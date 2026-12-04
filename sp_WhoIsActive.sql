@@ -13,74 +13,176 @@ http://whoisactive.com
 
 *********************************************************************************************/
 CREATE OR ALTER PROCEDURE [dbo].[sp_WhoIsActive]
+	@show_sleeping_spids tinyint = 1,
+	@get_transaction_info bit = 0,
+	@get_locks bit = 0
 AS
 BEGIN
-    SET NOCOUNT ON
-	DECLARE @sql varchar(4000)
-	DECLARE @queryHashJson varchar(8000)
-	DECLARE @queryTimeJson varchar(8000)
-	
-	--Cache last execution times into JSON as not supported to Join System DMVs and user tables like QueryInsights
-	--Todo: QueryInsights has seperate tables per database, but we only check active one.
-	SELECT @queryHashJson='[' + string_agg ('{"query_hash":"' + replace(upper(sys.fn_varbintohexstr( query_hash)),'0X','0x')+ '"}',',') + ']' 
-	FROM sys.dm_exec_requests r
-	INNER JOIN sys.dm_exec_sessions s on s.session_id =r.session_id
-	WHERE r.session_id <> @@SPID
-	AND s.program_name <> 'QueryInsights'
+	SET NOCOUNT ON;
 
-	;WITH rh as (
-		SELECT distinct query_hash, FIRST_VALUE(total_elapsed_time_ms)  OVER (PARTITION BY query_hash ORDER BY start_time ) as time_ms 
-		FROM queryinsights.exec_requests_history h
-		WHERE query_hash IN 
-		(SELECT query_hash FROM OPENJSON(@queryhashJson) WITH (query_hash varchar(4000)) x)
-		AND status='Succeeded'
-	)
-	SELECT @queryTimeJson =  '[' + string_agg ('{"query_hash":"' + query_hash + '","time_ms":"' + convert(varchar(50),time_ms)  + '"}',',') + ']' 
-	FROM rh
+	IF @show_sleeping_spids IS NULL OR @show_sleeping_spids NOT IN (0,1,2)
+		THROW 50000, '@show_sleeping_spids must be 0, 1, or 2.', 1;
+	IF @get_transaction_info IS NULL OR @get_locks IS NULL
+		THROW 50000, 'Diagnostic flags cannot be NULL.', 1;
 
-	/* Query DMVs and Join to QueryInsights cached times in Json */
-	SELECT RIGHT('0' + CAST(r.total_elapsed_time / (1000 * 60 * 60 * 24) AS VARCHAR(10)),2) + ' ' + -- Days
-    RIGHT('0' + CAST((r.total_elapsed_time / (1000 * 60 * 60)) % 24 AS VARCHAR(2)), 2) + ':' + -- Hours
-    RIGHT('0' + CAST((r.total_elapsed_time / (1000 * 60)) % 60 AS VARCHAR(2)), 2) + ':' + -- Minutes
-    RIGHT('0' + CAST((r.total_elapsed_time / 1000) % 60 AS VARCHAR(2)), 2) + '.' + -- Seconds
-    RIGHT('00' + CAST(r.total_elapsed_time % 1000 AS VARCHAR(3)), 3) AS [dd hh:mm:ss.mss]
-	, r.session_id
-	, SUBSTRING(st.text, (r.statement_start_offset / 2)+1, ((CASE statement_end_offset WHEN -1 THEN DATALENGTH(st.text)ELSE r.statement_end_offset END-r.statement_start_offset)/ 2)+1)  AS sql_text
-	, s.login_name
-	, r.wait_type + ':' + CONVERT(varchar, r.wait_time) as wait_info
-	, r.cpu_time as cpu
-	, r.blocking_session_id
-	, r.logical_reads as reads
-	, r.writes
-	, r.reads as physical_reads
-	, r.status
-	, r.open_transaction_count as open_tran_count
-	, CASE WHEN r.percent_complete > 0 OR qt.time_ms is null THEN r.percent_complete else convert(decimal (9,2),r.total_elapsed_time /qt.time_ms * 100) END as percent_complete
-	, CASE WHEN r.percent_complete > 0 OR coalesce(qt.time_ms,0)  < 100 THEN null else dateadd(ss,convert(int,qt.time_ms/1000), r.start_time)  END as eta_time
-	, s.host_name
-	, db_name(s.database_id) as database_name
-	, s.program_name
-	, r.start_time
-	, s.login_time
-	, r.request_id
-	, r.query_plan_hash
-	, r.query_hash
-	, GETDATE() as collection_time
- 	FROM sys.dm_exec_requests r
-	CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) st
-	INNER JOIN sys.dm_exec_sessions s on s.session_id =r.session_id
-	LEFT JOIN OPENJSON(@queryTimeJson) WITH (
-		query_hash varchar(50) ,
-		time_ms float
-	) qt ON convert(varbinary(max), qt.query_hash,1)=r.query_hash
-	WHERE r.session_id <> @@SPID
-	AND s.program_name <> 'QueryInsights'
+	DECLARE @can_read_connections bit = 0
+	DECLARE @sql nvarchar(max)
+	DECLARE @ctes nvarchar(max) = N''
+	DECLARE @collection_time datetime
+
+	IF @show_sleeping_spids > 0
+	BEGIN
+		BEGIN TRY
+			--Connection metadata requires higher permissions than basic session monitoring.
+			EXEC sys.sp_executesql
+				N'SELECT @allowed = 1 FROM sys.dm_exec_connections WHERE session_id = @@SPID',
+				N'@allowed bit OUTPUT', @allowed = @can_read_connections OUTPUT
+		END TRY
+		BEGIN CATCH
+			SET @can_read_connections = 0
+		END CATCH
+	END
+
+	IF @get_transaction_info = 1
+		SET @ctes = N'transaction_info AS (
+			SELECT m.session_id, a.transaction_id, a.transaction_begin_time AS tran_start_time,
+				ROW_NUMBER() OVER (PARTITION BY m.session_id
+					ORDER BY a.transaction_begin_time,a.transaction_id) AS ordinal
+			FROM (
+				SELECT session_id, transaction_id FROM sys.dm_exec_requests
+				UNION
+				SELECT session_id, transaction_id FROM sys.dm_tran_session_transactions
+			) m
+			INNER JOIN sys.dm_tran_active_transactions a ON a.transaction_id = m.transaction_id
+		)'
+
+	IF @get_locks = 1
+		SET @ctes = @ctes + CASE WHEN @ctes = N'' THEN N'' ELSE N',' END + N'
+		lock_groups AS (
+			SELECT l.request_session_id AS session_id, l.resource_database_id AS database_id,
+				CASE WHEN l.resource_type = N''DATABASE'' THEN 1 ELSE 0 END AS is_database_lock,
+				CASE WHEN l.resource_type = N''OBJECT'' THEN l.resource_associated_entity_id END AS object_id,
+				l.resource_type, l.resource_associated_entity_id AS resource_id,
+				NULLIF(RTRIM(l.resource_description),N'''') AS resource_description,
+				l.request_mode, l.request_status, COUNT_BIG(*) AS request_count
+			FROM sys.dm_tran_locks l
+			GROUP BY l.request_session_id,l.resource_database_id,l.resource_type,
+				l.resource_associated_entity_id,NULLIF(RTRIM(l.resource_description),N''''),
+				l.request_mode,l.request_status
+		),
+		resource_locks AS (
+			SELECT g.session_id,g.database_id,g.is_database_lock,g.object_id,
+				SUM(g.request_count) AS lock_count,
+				N''['' + STRING_AGG(CONVERT(nvarchar(max),CONCAT(
+					N''{"resource_type":"'',STRING_ESCAPE(g.resource_type,''json''),
+					N''","resource_id":'',CASE WHEN g.resource_id IS NULL THEN N''null''
+						ELSE N''"'' + CONVERT(nvarchar(30),g.resource_id) + N''"'' END,
+					N'',"resource_description":'',CASE WHEN g.resource_description IS NULL THEN N''null''
+						ELSE N''"'' + STRING_ESCAPE(g.resource_description,''json'') + N''"'' END,
+					N'',"request_mode":"'',STRING_ESCAPE(g.request_mode,''json''),
+					N''","request_status":"'',STRING_ESCAPE(g.request_status,''json''),
+					N''","request_count":'',CONVERT(nvarchar(30),g.request_count),N''}''))
+					COLLATE DATABASE_DEFAULT,N'','') + N'']'' AS locks
+			FROM lock_groups g
+			GROUP BY g.session_id,g.database_id,g.is_database_lock,g.object_id
+		),
+		database_locks AS (
+			SELECT r.session_id,r.database_id,SUM(r.lock_count) AS lock_count,
+				COALESCE(MAX(CASE WHEN r.is_database_lock = 1 THEN r.locks END),N''[]'') AS locks,
+				COALESCE(N''['' + STRING_AGG(CASE WHEN r.is_database_lock = 0
+					THEN CONVERT(nvarchar(max),N''{"object_id":''
+						+ COALESCE(CONVERT(nvarchar(30),r.object_id),N''null'')
+						+ N'',"locks":'' + r.locks + N''}'') COLLATE DATABASE_DEFAULT END,N'','')
+					+ N'']'',N''[]'') AS objects
+			FROM resource_locks r
+			GROUP BY r.session_id,r.database_id
+		),
+		lock_info AS (
+			SELECT d.session_id,SUM(d.lock_count) AS lock_count,
+				N''{"databases":['' + STRING_AGG(CONVERT(nvarchar(max),CONCAT(
+					N''{"database_id":'',COALESCE(CONVERT(nvarchar(12),d.database_id),N''null''),
+					N'',"database_name":'',CASE WHEN DB_NAME(d.database_id) IS NULL THEN N''null''
+						ELSE N''"'' + STRING_ESCAPE(DB_NAME(d.database_id),''json'') + N''"'' END,
+					N'',"locks":'',d.locks,N'',"objects":'',d.objects,N''}''))
+					COLLATE DATABASE_DEFAULT,N'','') + N'']}'' AS locks
+			FROM database_locks d
+			GROUP BY d.session_id
+		)'
+
+	SET @sql = CASE WHEN @ctes = N'' THEN N'' ELSE N';WITH ' + @ctes END + N'
+	SELECT CASE WHEN elapsed.time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END
+		+ CONVERT(varchar(20),elapsed.time_ms / 86400000) + '' ''
+		+ RIGHT(''0'' + CONVERT(varchar(2),(elapsed.time_ms / 3600000) % 24),2) + '':''
+		+ RIGHT(''0'' + CONVERT(varchar(2),(elapsed.time_ms / 60000) % 60),2) + '':''
+		+ RIGHT(''0'' + CONVERT(varchar(2),(elapsed.time_ms / 1000) % 60),2) + ''.''
+		+ RIGHT(''00'' + CONVERT(varchar(3),elapsed.time_ms % 1000),3) AS [dd hh:mm:ss.mss]
+		, s.session_id
+		, CASE WHEN r.session_id IS NULL OR r.statement_start_offset IS NULL
+				OR r.statement_start_offset < 0 OR r.statement_end_offset IS NULL THEN st.text
+			ELSE SUBSTRING(st.text,(r.statement_start_offset / 2)+1,
+				((CASE WHEN r.statement_end_offset = -1 THEN DATALENGTH(st.text)
+					ELSE r.statement_end_offset END-r.statement_start_offset)/2)+1) END AS sql_text
+		, s.login_name
+		, r.wait_type + '':'' + CONVERT(varchar(20),r.wait_time) AS wait_info
+		, NULLIF(CASE WHEN r.session_id IS NULL THEN s.cpu_time ELSE r.cpu_time END,-1) AS cpu
+		, r.blocking_session_id
+		, CASE WHEN r.session_id IS NULL THEN s.logical_reads ELSE r.logical_reads END AS reads
+		, CASE WHEN r.session_id IS NULL THEN s.writes ELSE r.writes END AS writes
+		, CASE WHEN r.session_id IS NULL THEN s.reads ELSE r.reads END AS physical_reads
+		, COALESCE(r.status,s.status) AS status
+		, s.open_transaction_count AS open_tran_count
+		, r.percent_complete
+		, CAST(NULL AS decimal(9,2)) AS estimated_percent_complete
+		, CAST(NULL AS datetime) AS eta_time
+		, s.host_name
+		, DB_NAME(COALESCE(r.database_id,s.database_id)) AS database_name
+		, s.program_name
+		, COALESCE(r.start_time,s.last_request_end_time,s.login_time) AS start_time
+		, s.login_time
+		, r.request_id
+		, r.query_plan_hash
+		, r.query_hash
+		, @collection_time AS collection_time
+		, r.dist_statement_id
+		, s.status AS session_status
+		, ' + CASE WHEN @get_transaction_info = 1 THEN N'tx.transaction_id'
+			ELSE N'r.transaction_id' END + N' AS transaction_id
+		, ' + CASE WHEN @get_transaction_info = 1 THEN N'tx.tran_start_time'
+			ELSE N'CAST(NULL AS datetime)' END + N' AS tran_start_time
+		, ' + CASE WHEN @get_transaction_info = 1 THEN N'CASE WHEN tx.tran_start_time > @collection_time THEN CONVERT(bigint,0)
+				ELSE DATEDIFF_BIG(millisecond,tx.tran_start_time,@collection_time) END'
+			ELSE N'CAST(NULL AS bigint)' END + N' AS tran_elapsed_time_ms
+		, ' + CASE WHEN @get_locks = 1 THEN N'COALESCE(lk.lock_count,CONVERT(bigint,0))'
+			ELSE N'CAST(NULL AS bigint)' END + N' AS lock_count
+		, ' + CASE WHEN @get_locks = 1 THEN N'COALESCE(lk.locks,N''{"databases":[]}'')'
+			ELSE N'CAST(NULL AS nvarchar(max))' END + N' AS locks
+	FROM sys.dm_exec_sessions s
+	LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
+	' + CASE WHEN @can_read_connections = 1 THEN
+		N'OUTER APPLY (SELECT TOP(1) c0.most_recent_sql_handle
+			FROM sys.dm_exec_connections c0 WHERE c0.session_id = s.session_id
+			ORDER BY c0.connect_time DESC,c0.connection_id) c' ELSE N'' END + N'
+	OUTER APPLY sys.dm_exec_sql_text(' + CASE WHEN @can_read_connections = 1 THEN
+		N'CASE WHEN r.session_id IS NULL THEN c.most_recent_sql_handle ELSE r.sql_handle END'
+		ELSE N'r.sql_handle' END + N') st
+	CROSS APPLY (SELECT CASE WHEN r.session_id IS NULL
+		THEN CASE WHEN COALESCE(s.last_request_end_time,s.login_time) > @collection_time THEN CONVERT(bigint,0)
+			ELSE DATEDIFF_BIG(millisecond,COALESCE(s.last_request_end_time,s.login_time),@collection_time) END
+		ELSE CONVERT(bigint,r.total_elapsed_time) END AS time_ms) elapsed
+	' + CASE WHEN @get_transaction_info = 1 THEN
+		N'LEFT JOIN transaction_info tx ON tx.session_id = s.session_id AND tx.ordinal = 1' ELSE N'' END + N'
+	' + CASE WHEN @get_locks = 1 THEN
+		N'LEFT JOIN lock_info lk ON lk.session_id = s.session_id' ELSE N'' END + N'
+	WHERE s.session_id <> @@SPID AND s.is_user_process = 1
+		AND (s.program_name IS NULL OR s.program_name <> ''QueryInsights'')
+		AND (r.session_id IS NOT NULL OR @show_sleeping_spids = 2
+			OR (@show_sleeping_spids = 1 AND s.open_transaction_count > 0))
+	ORDER BY COALESCE(r.start_time,s.last_request_end_time,s.login_time),s.session_id,r.request_id'
+
+	SET @collection_time = GETDATE()
+	EXEC sys.sp_executesql @sql, N'@show_sleeping_spids tinyint, @collection_time datetime',
+		@show_sleeping_spids = @show_sleeping_spids, @collection_time = @collection_time
 END
 GO
 
 exec [dbo].[sp_WhoIsActive]
-
-
---select * from queryinsights.exec_requests_history h where query_hash = '0x1FECEBBDD99ECDD4'
-
---select * from queryinsights.exec_requests_history

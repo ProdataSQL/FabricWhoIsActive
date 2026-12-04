@@ -1,0 +1,466 @@
+#Requires -Version 7.0
+#Requires -Modules Microsoft.PowerShell.ThreadJob
+
+<#
+.SYNOPSIS
+Optional integration-test utility for the Fabric version of dbo.sp_WhoIsActive.
+
+.DESCRIPTION
+Reuses three encrypted ODBC connections to check session filtering, transaction
+diagnostics, JSON locks, and a controlled sleeping-blocker/DDL scenario.
+Synthetic DMV inputs also exercise boundary cases without replacing the procedure.
+
+Creates a uniquely named fixture table. Cleanup rolls back test transactions and
+attempts to remove the confirmed fixture after success or failure, reporting any
+cleanup errors without masking the original failure. Existing workload tables
+and sessions are not modified. An unconfirmed CREATE is reported for manual
+inspection instead of deleting an object whose ownership has not been established.
+
+.PARAMETER Server
+Fabric Warehouse SQL endpoint.
+
+.PARAMETER Database
+Test Warehouse database containing dbo.sp_WhoIsActive.
+
+.PARAMETER User
+Entra user identity for interactive authentication when connections are opened.
+
+.PARAMETER Driver
+Installed Microsoft ODBC SQL Server driver. Defaults to ODBC Driver 17 for SQL Server.
+
+.PARAMETER Deploy
+Installs the repository's sp_WhoIsActive.sql before testing. Without this switch,
+the installed definition must already match the local file.
+
+.EXAMPLE
+.\test\Test-WhoIsActive.ps1 -Server '<SQL-endpoint>' -Database '<database>' -User '<Entra-user>' -Deploy
+
+.NOTES
+Run only in a test database with permission to execute the procedure, query its
+DMVs, read its definition, and create/alter/drop the fixture table. Deploy also
+requires permission to create or alter the procedure. Detailed coverage and
+remaining validation gaps are recorded in the accompanying commit description.
+#>
+
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Server,
+    [Parameter(Mandatory)][string]$Database,
+    [Parameter(Mandatory)][string]$User,
+    [string]$Driver = 'ODBC Driver 17 for SQL Server',
+    [switch]$Deploy
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Invoke-Query {
+    param($Connection, [string]$Sql)
+    $command = $Connection.CreateCommand()
+    $command.CommandText = $Sql
+    $command.CommandTimeout = 30
+    try {
+        $reader = $command.ExecuteReader()
+        try {
+            # DMV outer joins require nullable columns without inferred table constraints.
+            $table = [System.Data.DataTable]::new()
+            for ($column = 0; $column -lt $reader.FieldCount; $column++) {
+                $null = $table.Columns.Add($reader.GetName($column),$reader.GetFieldType($column))
+            }
+            while ($reader.Read()) {
+                $values = [object[]]::new($reader.FieldCount)
+                $null = $reader.GetValues($values)
+                $null = $table.Rows.Add($values)
+            }
+            return ,$table
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+    finally {
+        $command.Dispose()
+    }
+}
+
+function Invoke-Statement {
+    param($Connection, [string]$Sql)
+    $command = $Connection.CreateCommand()
+    $command.CommandText = $Sql
+    $command.CommandTimeout = 30
+    try { $null = $command.ExecuteNonQuery() }
+    finally { $command.Dispose() }
+}
+
+function Assert-Condition {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) { throw $Message }
+}
+
+function Assert-LockJson {
+    param($Row)
+    Assert-Condition ($Row.locks -is [string]) 'Enabled lock collection must return JSON, including when there are no locks.'
+    $document = ConvertFrom-Json -InputObject $Row.locks -Depth 64 -ErrorAction Stop
+    [long]$total = 0
+    foreach ($database in @($document.databases)) {
+        $groups = @($database.locks) + @($database.objects | ForEach-Object { $_.locks })
+        foreach ($group in $groups) {
+            Assert-Condition ($null -eq $group.resource_id -or $group.resource_id -is [string]) 'Resource IDs must be JSON strings or null, never imprecise numbers.'
+            Assert-Condition ($group.request_count -isnot [string] -and $group.request_count -gt 0) 'Lock request counts must be positive JSON numbers.'
+            $total += $group.request_count
+        }
+    }
+    Assert-Condition ($total -eq $Row.lock_count) 'JSON request counts must add up to lock_count.'
+    return $document
+}
+
+$builder = [System.Data.Odbc.OdbcConnectionStringBuilder]::new()
+$builder.Driver = $Driver
+$builder['Server'] = $Server
+$builder['Database'] = $Database
+$builder['UID'] = $User
+$builder['Authentication'] = 'ActiveDirectoryInteractive'
+$builder['Encrypt'] = 'yes'
+$builder['TrustServerCertificate'] = 'no'
+$builder['APP'] = 'FabricWhoIsActive.Diagnostics'
+$connections = [System.Collections.Generic.List[System.Data.Odbc.OdbcConnection]]::new()
+$fixtureName = 'WhoIsActive_Test_' + [guid]::NewGuid().ToString('N').Substring(0,12)
+$fixture = "[dbo].[$fixtureName]"
+$fixtureCreated = $false
+$createAttempted = $false
+$job = $null
+$waitCommand = $null
+$failure = $null
+$cleanupFailures = [System.Collections.Generic.List[string]]::new()
+# Resolve relative to the utility, not the caller's current working directory.
+$procedurePath = Join-Path $PSScriptRoot '..\sp_WhoIsActive.sql'
+
+try {
+    # Keep three connections open for all cases instead of authenticating per query.
+    foreach ($role in @('monitor','blocker','waiter')) {
+        $connection = [System.Data.Odbc.OdbcConnection]::new($builder.ConnectionString)
+        $connections.Add($connection)
+        $connection.Open()
+        Write-Host "Opened $role connection."
+    }
+    $monitor, $blocker, $waiter = $connections.ToArray()
+    $monitorId = [int](Invoke-Query $monitor 'SELECT @@SPID AS session_id').Rows[0].session_id
+    $blockerId = [int](Invoke-Query $blocker 'SELECT @@SPID AS session_id').Rows[0].session_id
+    $waiterId = [int](Invoke-Query $waiter 'SELECT @@SPID AS session_id').Rows[0].session_id
+
+    $source = Get-Content -Raw -LiteralPath $procedurePath
+    $batches = [regex]::Split($source,'(?im)^\s*GO\s*$')
+    if ($Deploy) {
+        foreach ($batch in $batches) {
+            if (-not [string]::IsNullOrWhiteSpace($batch)) {
+                Invoke-Statement $monitor $batch
+            }
+        }
+        Write-Host 'Deployed dbo.sp_WhoIsActive.'
+    }
+
+    # Prevent a mixed run of installed SQL and different local serializer/body fixtures.
+    $procedureBatches = @($batches | Where-Object { $_ -match '(?im)^CREATE OR ALTER PROCEDURE \[dbo\]\.\[sp_WhoIsActive\]' })
+    Assert-Condition ($procedureBatches.Count -eq 1) 'The local procedure batch must be identified exactly once.'
+    $definition = Invoke-Query $monitor "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.sp_WhoIsActive')) AS definition"
+    Assert-Condition ($definition.Rows[0].definition -is [string]) 'Cannot read the installed procedure definition. Deploy it or grant VIEW DEFINITION before testing.'
+    $declaration = '(?im)^(?:CREATE(?:\s+OR\s+ALTER)?|ALTER)\s+PROCEDURE'
+    $expectedDefinition = [regex]::Replace($procedureBatches[0].Trim().Replace("`r`n","`n"),$declaration,'CREATE PROCEDURE')
+    $actualDefinition = [regex]::Replace($definition.Rows[0].definition.Trim().Replace("`r`n","`n"),$declaration,'CREATE PROCEDURE')
+    Assert-Condition ($actualDefinition -ceq $expectedDefinition) 'Installed procedure differs from the local source. Use -Deploy before testing.'
+    Write-Host 'PASS: installed and local procedure definitions match.'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
+    Assert-Condition ($rows.Select("session_id = $monitorId").Count -eq 0) 'Monitor must exclude itself.'
+    Assert-Condition ($rows.Select("session_id = $blockerId OR session_id = $waiterId").Count -eq 0) 'Default output must exclude ordinary idle sessions.'
+    Assert-Condition ($rows.Select('estimated_percent_complete IS NOT NULL OR eta_time IS NOT NULL').Count -eq 0) 'Historical estimates must stay disabled.'
+    Assert-Condition ($rows.Select('cpu = -1').Count -eq 0) 'Unavailable CPU must be NULL.'
+    Write-Host 'PASS: default output and disabled estimates.'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 2'
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'All-session mode must include the first idle connection exactly once.'
+    Assert-Condition ($rows.Select("session_id = $waiterId").Count -eq 1) 'All-session mode must include the second idle connection exactly once.'
+    Write-Host 'PASS: all-session mode, without duplicate sessions.'
+
+    foreach ($arguments in @('@show_sleeping_spids = 3','@show_sleeping_spids = NULL',
+        '@get_transaction_info = NULL','@get_locks = NULL')) {
+        $rejected = $false
+        try { Invoke-Statement $monitor "EXEC dbo.sp_WhoIsActive $arguments" }
+        catch [System.Data.Odbc.OdbcException] {
+            $rejected = @($_.Exception.Errors | Where-Object NativeError -eq 50000).Count -gt 0
+            if (-not $rejected) { throw }
+        }
+        Assert-Condition $rejected "Invalid arguments must be rejected: $arguments"
+    }
+    Write-Host 'PASS: invalid parameter validation.'
+
+    $createAttempted = $true
+    Invoke-Statement $monitor "CREATE TABLE $fixture (id int NOT NULL, test_value int NOT NULL)"
+    $fixtureCreated = $true
+    Invoke-Statement $monitor "INSERT INTO $fixture (id,test_value) VALUES (1,0)"
+    $fixtureId = [int](Invoke-Query $monitor "SELECT OBJECT_ID('dbo.$fixtureName') AS object_id").Rows[0].object_id
+
+    # Exercise the production serializer with duplicates and JSON-sensitive characters.
+    $serializer = [regex]::Match($source,"(?s)IF @get_locks = 1\s+SET @ctes = @ctes \+ CASE WHEN @ctes = N'' THEN N'' ELSE N',' END \+ N'(?<ctes>(?:''|[^'])*)'")
+    Assert-Condition $serializer.Success 'The production lock serializer must be located for the serialization fixture.'
+    $lockCtes = $serializer.Groups['ctes'].Value.Replace("''","'")
+    $lockSource = @'
+SELECT @probe_session_id AS request_session_id,v.database_id AS resource_database_id,v.resource_type,
+    v.resource_id AS resource_associated_entity_id,v.resource_description,v.request_mode,v.request_status
+FROM (VALUES
+    (DB_ID(),N'DATABASE',CONVERT(bigint,0),CONVERT(nvarchar(256),N''),N'S',N'GRANT'),
+    (DB_ID(),N'OBJECT',@probe_object_id,@description,N'IX',N'GRANT'),
+    (DB_ID(),N'OBJECT',@probe_object_id,@description,N'IX',N'GRANT'),
+    (32767,N'KEY',CONVERT(bigint,9223372036854775807),CONVERT(nvarchar(256),NULL),N'Sch-S',N'WAIT'),
+    (32767,N'KEY',CONVERT(bigint,NULL),CONVERT(nvarchar(256),NULL),N'S',N'GRANT')
+) v(database_id,resource_type,resource_id,resource_description,request_mode,request_status)
+'@
+    $lockCtes = $lockCtes.Replace('FROM sys.dm_tran_locks l',"FROM ($lockSource) l")
+    $serializationSql = @"
+DECLARE @probe_session_id int = $blockerId;
+DECLARE @probe_object_id bigint = $fixtureId;
+DECLARE @description nvarchar(256) = N'quote" backslash\' + NCHAR(10) + NCHAR(9) + NCHAR(381);
+;WITH $lockCtes
+SELECT @description AS expected_description,lock_count,locks FROM lock_info;
+"@
+    $serialized = Invoke-Query $monitor $serializationSql
+    $document = Assert-LockJson $serialized.Rows[0]
+    Assert-Condition ($document.databases.Count -eq 2) 'Lock JSON must keep separate databases.'
+    $object = @($document.databases | ForEach-Object { $_.objects } | Where-Object object_id -eq $fixtureId)
+    Assert-Condition ($object.Count -eq 1 -and $object[0].locks.Count -eq 1 -and $object[0].locks[0].request_count -eq 2) 'Equivalent lock requests must be grouped with a request count.'
+    Assert-Condition ($object[0].locks[0].resource_description -ceq $serialized.Rows[0].expected_description) 'JSON descriptions must round-trip quotes, slashes, control characters, and Unicode.'
+    $unknown = @($document.databases | Where-Object database_id -eq 32767)
+    Assert-Condition ($unknown.Count -eq 1) 'The unknown database fixture must appear exactly once.'
+    $unknown = $unknown[0]
+    Assert-Condition ($null -eq $unknown.database_name -and $null -eq $unknown.objects[0].object_id -and $null -eq $unknown.objects[0].locks[0].resource_description) 'Unknown database, object, and resource descriptions must remain JSON null.'
+    $unknownLocks = @($unknown.objects | ForEach-Object { $_.locks })
+    Assert-Condition (@($unknownLocks | Where-Object resource_id -CEQ '9223372036854775807').Count -eq 1) 'Int64 resource IDs must round-trip exactly as JSON strings.'
+    Assert-Condition (@($unknownLocks | Where-Object { $null -eq $_.resource_id }).Count -eq 1) 'Missing resource IDs must remain JSON null.'
+    Write-Host 'PASS: hierarchical lock JSON, grouped counts, escaping, and unknown resources.'
+
+    $largeSource = @'
+SELECT @probe_session_id AS request_session_id,DB_ID() AS resource_database_id,N'OBJECT' AS resource_type,
+    CONVERT(bigint,a.n * 10 + b.n + 1) AS resource_associated_entity_id,
+    CONVERT(nvarchar(256),REPLICATE(N'x',200)) AS resource_description,N'S' AS request_mode,N'GRANT' AS request_status
+FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) a(n)
+CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(n)
+'@
+    $largeCtes = $serializer.Groups['ctes'].Value.Replace("''","'").Replace(
+        'FROM sys.dm_tran_locks l',"FROM ($largeSource) l")
+    $serialized = Invoke-Query $monitor "DECLARE @probe_session_id int = $blockerId; ;WITH $largeCtes SELECT lock_count,locks FROM lock_info"
+    $null = Assert-LockJson $serialized.Rows[0]
+    Assert-Condition ($serialized.Rows[0].locks.Length -gt 8000 -and $serialized.Rows[0].lock_count -eq 100) 'Large lock documents must not truncate or lose resource groups.'
+    Write-Host 'PASS: production JSON serializer above 8 KB.'
+
+    # Execute controlled copies of the production body; never install these DMV fixtures.
+    $bodyMatch = [regex]::Match($source,'(?s)\bAS\s+BEGIN\s*(?<body>.*)\r?\nEND\s*\r?\nGO')
+    Assert-Condition $bodyMatch.Success 'The production body must be located for controlled DMV fixtures.'
+    $body = $bodyMatch.Groups['body'].Value
+    $emptyBody = $body.Replace('FROM sys.dm_tran_locks l','FROM sys.dm_tran_locks l WHERE 1=0')
+    $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=0,@get_locks bit=1; " + $emptyBody)
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'Empty-lock fixture must include the idle test actor.'
+    foreach ($row in $rows.Rows) {
+        Assert-Condition ($row.lock_count -eq 0 -and $row.locks -ceq '{"databases":[]}') 'An empty lock source must produce zero and an empty databases array.'
+    }
+    Write-Host 'PASS: production projection with no visible locks.'
+
+    $cpuBody = $body.Replace('s.cpu_time','CONVERT(int,-1)').Replace('r.cpu_time','CONVERT(int,-1)')
+    $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=0,@get_locks bit=0; " + $cpuBody)
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1 -and $rows.Select('cpu IS NOT NULL').Count -eq 0) 'Unavailable request/session CPU must deterministically become NULL.'
+    Write-Host 'PASS: injected CPU sentinels normalize to NULL.'
+
+    $transactionCte = [regex]::Match($source,"(?s)IF @get_transaction_info = 1\s+SET @ctes = N'(?<ctes>(?:''|[^'])*)'")
+    Assert-Condition $transactionCte.Success 'The production transaction CTE must be located for the transaction fixture.'
+    foreach ($requestTransactionId in @(0,200)) {
+        $fakeTransactions = $transactionCte.Groups['ctes'].Value.Replace(
+        'FROM sys.dm_exec_requests',"FROM (SELECT $blockerId AS session_id,CONVERT(bigint,$requestTransactionId) AS transaction_id) requests").Replace(
+        'FROM sys.dm_tran_session_transactions',"FROM (SELECT $blockerId AS session_id,CONVERT(bigint,100) AS transaction_id) sessions").Replace(
+        'INNER JOIN sys.dm_tran_active_transactions a',@'
+INNER JOIN (VALUES
+    (CONVERT(bigint,100),DATEADD(minute,-2,@collection_time)),
+    (CONVERT(bigint,200),DATEADD(minute,-1,@collection_time))
+) a(transaction_id,transaction_begin_time)
+'@)
+        $transactionBody = $body.Replace($transactionCte.Groups['ctes'].Value,$fakeTransactions).Replace(
+            'r.transaction_id',"CONVERT(bigint,$requestTransactionId)")
+        $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=1,@get_locks bit=0; " + $transactionBody)
+        $idle = @($rows.Select("session_id = $blockerId"))
+        Assert-Condition ($idle.Count -eq 1) 'The transaction fixture must include its idle actor exactly once.'
+        $idle = $idle[0]
+        Assert-Condition ($idle.transaction_id -eq 100 -and $idle.tran_start_time -eq $idle.collection_time.AddMinutes(-2) -and $idle.tran_elapsed_time_ms -eq 120000) 'Transaction ID and age must describe the same oldest transaction, not a different request transaction.'
+    }
+    Write-Host 'PASS: transaction identity and start time stay paired with multiple mapped transactions.'
+
+    # Keep a real transaction idle while the separate monitor connection observes it.
+    Invoke-Statement $blocker "BEGIN TRAN; DECLARE @touch int; SELECT TOP(1) @touch = 1 FROM $fixture;"
+    # A zero-row capability probe tests the branch, not lower-privileged authentication.
+    $noConnectionsBody = $body.Replace('FROM sys.dm_exec_connections WHERE session_id = @@SPID',
+        'FROM sys.dm_exec_connections WHERE 1=0')
+    foreach ($sleepingMode in @(1,2)) {
+        $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=$sleepingMode,@get_transaction_info bit=1,@get_locks bit=1; " + $noConnectionsBody)
+        $idle = @($rows.Select("session_id = $blockerId"))
+        Assert-Condition ($idle.Count -eq 1 -and $idle[0].sql_text -is [DBNull] -and $idle[0].tran_start_time -is [datetime] -and $idle[0].lock_count -ge 0) 'Unavailable connection metadata must preserve the idle transaction and optional diagnostics with NULL SQL text.'
+    }
+    Write-Host 'PASS: idle diagnostics without connection metadata (simulated capability, not a permission test).'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
+    $idle = @($rows.Select("session_id = $blockerId"))
+    Assert-Condition ($idle.Count -eq 1) 'Default output must include an idle session with an open transaction.'
+    Assert-Condition ($idle[0].status -eq 'sleeping' -and $idle[0].open_tran_count -gt 0) 'Idle transaction must have sleeping status and a positive transaction count.'
+    Assert-Condition ($idle[0].sql_text -is [string] -and $idle[0].sql_text.Contains($fixtureName)) 'Idle transaction must show its last batch.'
+    Assert-Condition ($idle[0].request_id -is [DBNull] -and $idle[0].dist_statement_id -is [DBNull]) 'Idle session must not inherit request identifiers.'
+    Assert-Condition ($idle[0].tran_start_time -is [DBNull] -and $idle[0].locks -is [DBNull]) 'Optional diagnostics must be NULL when disabled.'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 0'
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Active-only mode must exclude idle transactions.'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 0, @get_transaction_info = 1, @get_locks = 1'
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Active-only diagnostics must work without the connection-metadata join.'
+    Write-Host 'PASS: idle transaction visibility, last SQL text, and active-only mode.'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1'
+    $idle = @($rows.Select("session_id = $blockerId"))
+    Assert-Condition ($idle.Count -eq 1 -and $idle[0].tran_start_time -is [datetime] -and $idle[0].locks -is [DBNull]) 'Transaction-only mode must work without lock collection.'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_locks = 1'
+    $idle = @($rows.Select("session_id = $blockerId"))
+    Assert-Condition ($idle.Count -eq 1 -and $idle[0].lock_count -gt 0 -and $idle[0].tran_start_time -is [DBNull]) 'Lock-only mode must work without transaction collection.'
+    Write-Host 'PASS: independent optional diagnostic modes.'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1'
+    $idle = @($rows.Select("session_id = $blockerId"))
+    Assert-Condition ($idle.Count -eq 1) 'Diagnostic joins must not duplicate the idle session.'
+    Assert-Condition ($idle[0].tran_start_time -is [datetime] -and $idle[0].tran_elapsed_time_ms -ge 0) 'Transaction start and age must be available.'
+    Assert-Condition ($idle[0].transaction_id -isnot [DBNull]) 'Idle transaction must have a transaction ID.'
+    Assert-Condition ($idle[0].lock_count -ge 0) 'Lock diagnostics must return a count for the idle transaction.'
+    foreach ($row in $rows.Rows) { $null = Assert-LockJson $row }
+    Write-Host 'PASS: transaction start, transaction ID, and lock count.'
+    Invoke-Statement $blocker 'ROLLBACK'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Idle session must disappear after rollback.'
+    Write-Host 'PASS: transaction cleanup removes the idle session.'
+
+    Invoke-Statement $blocker "BEGIN TRAN; UPDATE $fixture SET test_value = test_value + 1 WHERE id = 1;"
+    $waitCommand = $waiter.CreateCommand()
+    # Schema modification conflicts with the writer's table lock under snapshot isolation.
+    # The supplementary Unicode marker also checks byte-based statement offsets.
+    $waitCommand.CommandText = "/* WhoIsActiveOffsetMarker $([char]::ConvertFromUtf32(0x1F600)) */ SELECT 1; ALTER TABLE $fixture ADD blocked_column int NULL;"
+    $waitCommand.CommandTimeout = 90
+    $job = Start-ThreadJob -ArgumentList $waitCommand -ScriptBlock {
+        param($Command)
+        $ErrorActionPreference = 'Stop'
+        $null = $Command.ExecuteNonQuery()
+    }
+
+    $blocked = $false
+    $pollTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($pollTimer.Elapsed.TotalSeconds -lt 30) {
+        Start-Sleep -Milliseconds 250
+        $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1'
+        $waiting = @($rows.Select("session_id = $waiterId"))
+        if ($waiting.Count -eq 1 -and $waiting[0].blocking_session_id -eq $blockerId) {
+            $blocked = $true
+            break
+        }
+        if ($job.State -in @('Completed','Failed','Stopped')) { break }
+    }
+    if (-not $blocked) {
+        Write-Host "Waiter job state: $($job.State)"
+        Write-Host ($rows.Select("session_id = $blockerId OR session_id = $waiterId") |
+            Format-List session_id,status,blocking_session_id,open_tran_count,wait_info,locks | Out-String)
+        if ($job.State -in @('Completed','Failed','Stopped')) {
+            $null = Receive-Job -Job $job -ErrorAction Stop
+        }
+        throw 'Fixture schema modification must expose the expected blocking session.'
+    }
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'Sleeping blocker must remain visible alongside the blocked request.'
+    $leader = $rows.Select("session_id = $blockerId")[0]
+    $leaderLocks = Assert-LockJson $leader
+    $fixtureObjects = @($leaderLocks.databases | ForEach-Object { $_.objects } | Where-Object object_id -eq $fixtureId)
+    Assert-Condition ($leader.lock_count -gt 0 -and $fixtureObjects.Count -eq 1) 'Sleeping blocker JSON must identify the fixture object.'
+    Assert-Condition ($waiting[0].request_id -isnot [DBNull] -and $waiting[0].dist_statement_id -is [guid]) 'Active blocked request must retain its identifiers.'
+    Assert-Condition ($waiting[0].sql_text -is [string] -and $waiting[0].sql_text.Contains($fixtureName)) 'Blocked SQL text must identify the fixture.'
+    $offsetRows = Invoke-Query $monitor "SELECT statement_start_offset,statement_end_offset FROM sys.dm_exec_requests WHERE session_id = $waiterId"
+    Assert-Condition ($offsetRows.Rows.Count -eq 1) 'The blocked test request must remain visible for offset validation.'
+    $offset = $offsetRows.Rows[0]
+    if ($offset.statement_start_offset -isnot [DBNull] -and $offset.statement_start_offset -ge 0 -and $offset.statement_end_offset -isnot [DBNull]) {
+        Assert-Condition ($waiting[0].sql_text.TrimStart().StartsWith('ALTER TABLE ') -and -not $waiting[0].sql_text.Contains('WhoIsActiveOffsetMarker')) 'Statement slicing must select the exact ALTER start after the supplementary Unicode marker.'
+    }
+    $rawLocks = Invoke-Query $monitor "SELECT COUNT_BIG(*) AS lock_count FROM sys.dm_tran_locks WHERE request_session_id = $waiterId"
+    $null = Assert-LockJson $waiting[0]
+    Assert-Condition ($waiting[0].lock_count -eq $rawLocks.Rows[0].lock_count) 'Blocked-request lock count must match the source DMV.'
+    Write-Host 'PASS: real blocking, sleeping blocker, active request IDs, and source lock count.'
+
+    Invoke-Statement $blocker 'ROLLBACK'
+    $null = Wait-Job -Job $job -Timeout 30
+    if ($job.State -eq 'Failed') { $null = Receive-Job -Job $job -ErrorAction Stop }
+    Assert-Condition ($job.State -eq 'Completed') 'Blocked request must complete after blocker rollback.'
+    $null = Receive-Job -Job $job -ErrorAction Stop
+    $column = Invoke-Query $monitor "SELECT COUNT(*) AS column_count FROM sys.columns WHERE object_id = OBJECT_ID('dbo.$fixtureName') AND name = 'blocked_column'"
+    Assert-Condition ($column.Rows[0].column_count -eq 1) 'The previously blocked schema change must finish successfully.'
+    Write-Host 'PASS: waiter completes after releasing the blocker.'
+}
+catch {
+    # Cleanup must not replace the error that originally failed the test.
+    $failure = $_
+}
+finally {
+    try {
+        # A failed CREATE acknowledgement is not proof that this run owns an object.
+        if ($createAttempted -and -not $fixtureCreated) {
+            $cleanupFailures.Add("CREATE outcome unconfirmed; inspect possible orphaned fixture $fixture before removing anything manually.")
+        }
+        # Release the holder, then stop the waiter before reusing its connection.
+        if ($connections.Count -ge 2 -and $connections[1].State -eq 'Open') {
+            try { Invoke-Statement $connections[1] 'IF @@TRANCOUNT > 0 ROLLBACK' }
+            catch { $cleanupFailures.Add("Blocker rollback failed: $_") }
+        }
+        if ($job -and $job.State -notin @('Completed','Failed','Stopped')) {
+            try { $waitCommand.Cancel() }
+            catch { $cleanupFailures.Add("Waiter cancellation failed: $_") }
+            $null = Wait-Job -Job $job -Timeout 100
+        }
+        $waiterBusy = $job -and $job.State -notin @('Completed','Failed','Stopped')
+        for ($index = $connections.Count - 1; $index -ge 1; $index--) {
+            $connection = $connections[$index]
+            if ($connection.State -eq 'Open' -and -not ($index -eq 2 -and $waiterBusy)) {
+                try { Invoke-Statement $connection 'IF @@TRANCOUNT > 0 ROLLBACK' }
+                catch { $cleanupFailures.Add("Actor rollback failed: $_") }
+            }
+            try { $connection.Dispose() }
+            catch { $cleanupFailures.Add("Actor disconnect failed: $_") }
+        }
+        if ($waiterBusy) {
+            $null = Wait-Job -Job $job -Timeout 10
+            $waiterBusy = $job.State -notin @('Completed','Failed','Stopped')
+        }
+        if ($waiterBusy) {
+            $cleanupFailures.Add("Waiter did not stop; possible orphaned fixture $fixture.")
+        }
+        else {
+            if ($job) { Remove-Job -Job $job -Force }
+            if ($waitCommand) { $waitCommand.Dispose() }
+        }
+        if ($fixtureCreated) {
+            try {
+                Assert-Condition (-not $waiterBusy -and $connections[0].State -eq 'Open') 'Monitor must be usable and waiter stopped before removing the fixture.'
+                Invoke-Statement $connections[0] "DROP TABLE $fixture"
+                $remaining = Invoke-Query $connections[0] "SELECT OBJECT_ID('dbo.$fixtureName') AS object_id"
+                Assert-Condition ($remaining.Rows[0].object_id -is [DBNull]) 'The test fixture must be removed.'
+                Write-Host 'Removed the test fixture.'
+            }
+            catch { $cleanupFailures.Add("Possible orphaned fixture ${fixture}: $_") }
+        }
+    }
+    catch {
+        $cleanupFailures.Add("Cleanup failed; possible orphaned fixture ${fixture}: $_")
+    }
+    finally {
+        foreach ($connection in $connections) {
+            try { $connection.Dispose() }
+            catch { $cleanupFailures.Add("Connection disposal failed: $_") }
+        }
+    }
+}
+
+foreach ($cleanupFailure in $cleanupFailures) { Write-Warning $cleanupFailure -WarningAction Continue }
+if ($failure) { throw $failure }
+if ($cleanupFailures.Count -gt 0) { throw ($cleanupFailures -join [Environment]::NewLine) }
+Write-Host 'All Fabric diagnostics checks passed.'
