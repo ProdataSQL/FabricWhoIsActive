@@ -65,6 +65,8 @@ BEGIN
 	, r.request_id
 	, r.query_plan_hash
 	, r.query_hash
+	, r.label
+    , r.dist_statement_id
 	, GETDATE() as collection_time
  	FROM sys.dm_exec_requests r
 	CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) st
