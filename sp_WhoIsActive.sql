@@ -29,7 +29,7 @@ BEGIN
 	AND s.program_name <> 'QueryInsights'
 
 	;WITH rh as (
-		SELECT distinct query_hash, FIRST_VALUE(total_elapsed_time_ms)  OVER (PARTITION BY query_hash ORDER BY start_time ) as time_ms 
+		SELECT distinct query_hash, FIRST_VALUE(total_elapsed_time_ms)  OVER (PARTITION BY query_hash ORDER BY start_time DESC) as time_ms 
 		FROM queryinsights.exec_requests_history h
 		WHERE query_hash IN 
 		(SELECT query_hash FROM OPENJSON(@queryhashJson) WITH (query_hash varchar(4000)) x)
