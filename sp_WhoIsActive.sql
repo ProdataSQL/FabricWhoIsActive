@@ -32,38 +32,60 @@ BEGIN
 	DECLARE @sql nvarchar(max)
 	DECLARE @ctes nvarchar(max) = N''
 	DECLARE @collection_time datetime
-	DECLARE @blocking_pairs nvarchar(max) = N'[]'
+	DECLARE @blocking_counts nvarchar(max) = N'[]'
 
 	IF @find_block_leaders = 1
 	BEGIN
-		DECLARE @blocking_edges nvarchar(max), @new_blocking_pairs nvarchar(max)
-		SELECT @blocking_edges = N'[' + COALESCE(STRING_AGG(CONVERT(nvarchar(max),
-			JSON_OBJECT('session_id':e.session_id,'blocking_session_id':e.blocking_session_id)),N','),N'') + N']'
-		FROM (
-			SELECT DISTINCT session_id,blocking_session_id
+		--Nested execution scopes the indexed work tables to this collection, including on error.
+		EXEC sys.sp_executesql N'
+		SET IMPLICIT_TRANSACTIONS OFF
+		CREATE TABLE #WhoIsActive_BlockingEdges (
+			blocking_session_id int NOT NULL,session_id int NOT NULL,
+			PRIMARY KEY (blocking_session_id,session_id)
+		)
+		CREATE TABLE #WhoIsActive_BlockingPairs (
+			blocking_session_id int NOT NULL,session_id int NOT NULL,
+			PRIMARY KEY (blocking_session_id,session_id)
+		)
+		CREATE TABLE #WhoIsActive_BlockingFrontier (
+			blocking_session_id int NOT NULL,session_id int NOT NULL,
+			PRIMARY KEY (blocking_session_id,session_id)
+		)
+		CREATE TABLE #WhoIsActive_BlockingNext (
+			blocking_session_id int NOT NULL,session_id int NOT NULL,
+			PRIMARY KEY (blocking_session_id,session_id)
+		)
+		INSERT INTO #WhoIsActive_BlockingEdges
+			SELECT DISTINCT blocking_session_id,session_id
 			FROM sys.dm_exec_requests WHERE blocking_session_id > 0 AND session_id <> blocking_session_id
-		) e
-		SET @blocking_pairs = @blocking_edges
-
-		--Use a single edge snapshot; unique root/descendant pairs also terminate cycles.
-		WHILE @blocking_pairs <> N'[]'
+		INSERT INTO #WhoIsActive_BlockingPairs SELECT * FROM #WhoIsActive_BlockingEdges
+		INSERT INTO #WhoIsActive_BlockingFrontier SELECT * FROM #WhoIsActive_BlockingEdges
+		WHILE EXISTS (SELECT 1 FROM #WhoIsActive_BlockingFrontier)
 		BEGIN
-			SELECT @new_blocking_pairs = STRING_AGG(CONVERT(nvarchar(max),
-				JSON_OBJECT('session_id':n.session_id,'blocking_session_id':n.blocking_session_id)),N',')
-			FROM (
-				SELECT DISTINCT e.session_id,p.blocking_session_id
-				FROM OPENJSON(@blocking_pairs) WITH (session_id int,blocking_session_id int) p
-				INNER JOIN OPENJSON(@blocking_edges) WITH (session_id int,blocking_session_id int) e
+			TRUNCATE TABLE #WhoIsActive_BlockingNext
+			INSERT INTO #WhoIsActive_BlockingNext
+				SELECT DISTINCT p.blocking_session_id,e.session_id
+				FROM #WhoIsActive_BlockingFrontier p
+				INNER JOIN #WhoIsActive_BlockingEdges e
 					ON e.blocking_session_id = p.session_id
 				WHERE e.session_id <> p.blocking_session_id
 					AND NOT EXISTS (
-						SELECT 1 FROM OPENJSON(@blocking_pairs) WITH (session_id int,blocking_session_id int) seen
+						SELECT 1 FROM #WhoIsActive_BlockingPairs seen
 						WHERE seen.session_id = e.session_id AND seen.blocking_session_id = p.blocking_session_id
 					)
-			) n
-			IF @new_blocking_pairs IS NULL BREAK
-			SET @blocking_pairs = LEFT(@blocking_pairs,LEN(@blocking_pairs)-1) + N',' + @new_blocking_pairs + N']'
+			IF @@ROWCOUNT = 0 BREAK
+			INSERT INTO #WhoIsActive_BlockingPairs SELECT * FROM #WhoIsActive_BlockingNext
+			TRUNCATE TABLE #WhoIsActive_BlockingFrontier
+			INSERT INTO #WhoIsActive_BlockingFrontier SELECT * FROM #WhoIsActive_BlockingNext
 		END
+		SELECT @blocking_counts = N''['' + COALESCE(STRING_AGG(CONVERT(nvarchar(max),
+			JSON_OBJECT(''blocking_session_id'':n.blocking_session_id,
+				''blocked_session_count'':n.blocked_session_count)),N'',''),N'''') + N'']''
+		FROM (
+			SELECT blocking_session_id,COUNT(*) AS blocked_session_count
+			FROM #WhoIsActive_BlockingPairs GROUP BY blocking_session_id
+		) n',
+			N'@blocking_counts nvarchar(max) OUTPUT',@blocking_counts = @blocking_counts OUTPUT
 	END
 
 	IF @show_sleeping_spids > 0
@@ -101,11 +123,12 @@ BEGIN
 			SELECT l.request_session_id AS session_id, l.resource_database_id AS database_id,
 				CASE WHEN l.resource_type = N''DATABASE'' THEN 1 ELSE 0 END AS is_database_lock,
 				CASE WHEN l.resource_type = N''OBJECT'' THEN l.resource_associated_entity_id END AS object_id,
-				l.resource_type, l.resource_associated_entity_id AS resource_id,
+				l.resource_type + COALESCE(N''.'' + NULLIF(l.resource_subtype,N''''),N'''') AS resource_type,
+				l.resource_associated_entity_id AS resource_id,
 				NULLIF(RTRIM(l.resource_description),N'''') AS resource_description,
 				l.request_mode, l.request_status, COUNT_BIG(*) AS request_count
 			FROM sys.dm_tran_locks l
-			GROUP BY l.request_session_id,l.resource_database_id,l.resource_type,
+			GROUP BY l.request_session_id,l.resource_database_id,l.resource_type,l.resource_subtype,
 				l.resource_associated_entity_id,NULLIF(RTRIM(l.resource_description),N''''),
 				l.request_mode,l.request_status
 		),
@@ -150,9 +173,8 @@ BEGIN
 	IF @find_block_leaders = 1
 		SET @ctes = @ctes + CASE WHEN @ctes = N'' THEN N'' ELSE N',' END + N'
 		blocking_info AS (
-			SELECT blocking_session_id,COUNT(*) AS blocked_session_count
-			FROM OPENJSON(@blocking_pairs) WITH (blocking_session_id int)
-			GROUP BY blocking_session_id
+			SELECT blocking_session_id,blocked_session_count
+			FROM OPENJSON(@blocking_counts) WITH (blocking_session_id int,blocked_session_count int)
 		)'
 
 	SET @sql = CASE WHEN @ctes = N'' THEN N'' ELSE N';WITH ' + @ctes END + N'
@@ -164,10 +186,16 @@ BEGIN
 		+ RIGHT(''00'' + CONVERT(varchar(3),elapsed.time_ms % 1000),3) AS [dd hh:mm:ss.mss]
 		, s.session_id
 		, CASE WHEN r.session_id IS NULL OR r.statement_start_offset IS NULL
-				OR r.statement_start_offset < 0 OR r.statement_end_offset IS NULL THEN st.text
-			ELSE SUBSTRING(st.text,(r.statement_start_offset / 2)+1,
+				OR r.statement_start_offset < 0 OR r.statement_end_offset IS NULL
+				OR r.statement_start_offset % 2 <> 0 OR r.statement_end_offset < -1
+				OR r.statement_start_offset >= DATALENGTH(st.text)
+				OR (r.statement_end_offset <> -1 AND (
+					r.statement_end_offset % 2 <> 0 OR r.statement_end_offset < r.statement_start_offset
+					OR r.statement_end_offset >= DATALENGTH(st.text))) THEN st.text COLLATE DATABASE_DEFAULT
+			ELSE SUBSTRING(st.text COLLATE Latin1_General_100_BIN2,(r.statement_start_offset / 2)+1,
 				((CASE WHEN r.statement_end_offset = -1 THEN DATALENGTH(st.text)
-					ELSE r.statement_end_offset END-r.statement_start_offset)/2)+1) END AS sql_text
+					ELSE r.statement_end_offset END-r.statement_start_offset)/2)+1)
+				COLLATE DATABASE_DEFAULT END AS sql_text
 		, s.login_name
 		, r.wait_type + '':'' + CONVERT(varchar(20),r.wait_time) AS wait_info
 		, CAST(NULL AS bigint) AS CPU
@@ -206,6 +234,8 @@ BEGIN
 			''lock_timeout'':s.lock_timeout,''deadlock_priority'':s.deadlock_priority,
 			''command_type'':r.command)'
 			ELSE N'CAST(NULL AS nvarchar(max))' END + N' AS additional_info
+		, r.label
+		, r.dist_statement_id
 	FROM sys.dm_exec_sessions s
 	LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
 	' + CASE WHEN @can_read_connections = 1 THEN
@@ -233,9 +263,9 @@ BEGIN
 
 	SET @collection_time = GETDATE()
 	EXEC sys.sp_executesql @sql,
-		N'@show_sleeping_spids tinyint, @collection_time datetime, @blocking_pairs nvarchar(max)',
+		N'@show_sleeping_spids tinyint, @collection_time datetime, @blocking_counts nvarchar(max)',
 		@show_sleeping_spids = @show_sleeping_spids, @collection_time = @collection_time,
-		@blocking_pairs = @blocking_pairs
+		@blocking_counts = @blocking_counts
 END
 GO
 

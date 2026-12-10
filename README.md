@@ -18,14 +18,15 @@ Features:
 - front-end wait information
 - optional transaction start times and lock details
 - optional implicit-transaction identification and session settings
+- native query labels and statement identifiers
 
 ## V2 changes: column consolidation
 
 V2 consolidates the output around Adam Machanic's column names and limits live
 diagnostics to front-end sessions, transactions, locks, and blocking. It enables
 missing Adam diagnostics, adapts XML output to JSON, retains unavailable Adam
-runtime columns as `NULL`, removes Bob's unreliable ETA, and drops our extra
-top-level columns. Bob's valid query identifiers remain.
+runtime columns as `NULL`, and removes Bob's unreliable ETA. Fabric identifier
+extensions expose `query_hash`, `query_plan_hash`, `label`, and `dist_statement_id`.
 
 See [V2 changes and rationale](V2-changes.md) for the grouped column changes,
 compatibility notes, and the reasons behind each addition, removal, or adaptation.
@@ -94,6 +95,9 @@ counting the root itself, and nonpositive blocker IDs are excluded. Descendants
 can be counted even when they are filtered out of the displayed rows. No
 descendants produces `0`; disabled collection produces `NULL`. This is a
 best-effort snapshot, not an atomic view of the later session/lock reads.
+The collector uses indexed, session-local frontier tables, scoped to the call.
+Each discovered root/descendant pair is expanded once; the number of pairs can
+still grow quadratically on long chains, so collection remains opt-in.
 
 With `@get_additional_info = 1`, `additional_info` is JSON rather than Adam's XML.
 It includes front-end session settings: `text_size`, `language`, `date_format`,
@@ -104,7 +108,14 @@ for idle sessions. Execution `row_count`, memory, distributed metrics, SQL Agent
 details, connection subnodes, and task-level block details are not included.
 Disabled collection produces SQL `NULL`.
 
-With `@get_locks = 1`, `locks` summarizes `sys.dm_tran_locks` by session. `locks` is structured JSON, following the database/object/lock grouping of Adam Machanic's XML output rather than its exact XML schema. Database-level locks appear in each database's `locks` array; other resources appear in `objects[].locks`. Equivalent resource/mode/status entries are grouped with a numeric `request_count`. Resource IDs are decimal JSON strings so 64-bit identifiers survive JavaScript parsing without rounding; database/object IDs and counts remain numbers.
+With `@get_locks = 1`, `locks` summarizes `sys.dm_tran_locks` by session. `locks` is
+structured JSON, following the database/object/lock grouping of Adam Machanic's XML
+output rather than its exact XML schema. Database-level locks appear in each
+database's `locks` array; other resources appear in `objects[].locks`. Equivalent
+resource/subtype/mode/status entries are grouped with a numeric `request_count`.
+Nonempty subtypes qualify `resource_type` as `type.subtype`, following Adam's naming.
+Resource IDs are decimal JSON strings so 64-bit identifiers survive JavaScript
+parsing without rounding; database/object IDs and counts remain numbers.
 
 ```json
 {
@@ -137,8 +148,12 @@ under a lower-privileged Fabric identity have not been verified.
 
 Historical estimates and Bob's `eta_time` column are removed. Request elapsed
 time cannot safely be compared with statement history to estimate progress.
-Bob's `query_hash` and `query_plan_hash` identifiers remain; they are not
-distributed performance measurements.
+
+**Fabric identifier extensions:** `query_hash`, `query_plan_hash`, `label`, and
+`dist_statement_id` come directly from active request metadata. They are `NULL`
+for idle sessions. `label` is the native request label; it is not parsed from SQL
+text. The distributed statement ID identifies an execution but does not measure
+distributed performance. None of these fields requires QueryInsights.
 
 **Compatibility:** the result preserves Bob Duffy's remaining column names and
 relative order, renames `cpu` to Adam's `CPU`, removes `eta_time`, and appends Adam Machanic's `tran_start_time`,
@@ -148,6 +163,10 @@ exact output schema: JSON replaces XML, numeric output is unformatted, and the
 transaction timestamp has the semantics described above. Update consumers using
 `INSERT ... EXEC` or positional column access. Default output also now includes
 idle sessions with open transactions.
+
+The result has 29 columns. The native `label` and `dist_statement_id` extensions
+are appended after `additional_info`, preserving the positions of the existing
+27 columns rather than inserting fields into the inherited output.
 
 Other sources investigated on a Fabric daily endpoint:
 - `sys.dm_tran_database_transactions` is queryable, but its log counters were zero in the read-only probe; log metrics are not included in this procedure.
