@@ -15,7 +15,9 @@ http://whoisactive.com
 CREATE OR ALTER PROCEDURE [dbo].[sp_WhoIsActive]
 	@show_sleeping_spids tinyint = 1,
 	@get_transaction_info bit = 0,
-	@get_locks bit = 0
+	@get_locks bit = 0,
+	@find_block_leaders bit = 0,
+	@get_additional_info bit = 0
 AS
 BEGIN
 	SET NOCOUNT ON;
@@ -23,12 +25,46 @@ BEGIN
 	IF @show_sleeping_spids IS NULL OR @show_sleeping_spids NOT IN (0,1,2)
 		THROW 50000, '@show_sleeping_spids must be 0, 1, or 2.', 1;
 	IF @get_transaction_info IS NULL OR @get_locks IS NULL
+		OR @find_block_leaders IS NULL OR @get_additional_info IS NULL
 		THROW 50000, 'Diagnostic flags cannot be NULL.', 1;
 
 	DECLARE @can_read_connections bit = 0
 	DECLARE @sql nvarchar(max)
 	DECLARE @ctes nvarchar(max) = N''
 	DECLARE @collection_time datetime
+	DECLARE @blocking_pairs nvarchar(max) = N'[]'
+
+	IF @find_block_leaders = 1
+	BEGIN
+		DECLARE @blocking_edges nvarchar(max), @new_blocking_pairs nvarchar(max)
+		SELECT @blocking_edges = N'[' + COALESCE(STRING_AGG(CONVERT(nvarchar(max),
+			JSON_OBJECT('session_id':e.session_id,'blocking_session_id':e.blocking_session_id)),N','),N'') + N']'
+		FROM (
+			SELECT DISTINCT session_id,blocking_session_id
+			FROM sys.dm_exec_requests WHERE blocking_session_id > 0 AND session_id <> blocking_session_id
+		) e
+		SET @blocking_pairs = @blocking_edges
+
+		--Use a single edge snapshot; unique root/descendant pairs also terminate cycles.
+		WHILE @blocking_pairs <> N'[]'
+		BEGIN
+			SELECT @new_blocking_pairs = STRING_AGG(CONVERT(nvarchar(max),
+				JSON_OBJECT('session_id':n.session_id,'blocking_session_id':n.blocking_session_id)),N',')
+			FROM (
+				SELECT DISTINCT e.session_id,p.blocking_session_id
+				FROM OPENJSON(@blocking_pairs) WITH (session_id int,blocking_session_id int) p
+				INNER JOIN OPENJSON(@blocking_edges) WITH (session_id int,blocking_session_id int) e
+					ON e.blocking_session_id = p.session_id
+				WHERE e.session_id <> p.blocking_session_id
+					AND NOT EXISTS (
+						SELECT 1 FROM OPENJSON(@blocking_pairs) WITH (session_id int,blocking_session_id int) seen
+						WHERE seen.session_id = e.session_id AND seen.blocking_session_id = p.blocking_session_id
+					)
+			) n
+			IF @new_blocking_pairs IS NULL BREAK
+			SET @blocking_pairs = LEFT(@blocking_pairs,LEN(@blocking_pairs)-1) + N',' + @new_blocking_pairs + N']'
+		END
+	END
 
 	IF @show_sleeping_spids > 0
 	BEGIN
@@ -45,7 +81,10 @@ BEGIN
 
 	IF @get_transaction_info = 1
 		SET @ctes = N'transaction_info AS (
-			SELECT m.session_id, a.transaction_id, a.transaction_begin_time AS tran_start_time,
+			SELECT m.session_id, a.transaction_begin_time AS tran_start_time,
+				MAX(CASE WHEN a.transaction_type = 1
+					THEN CASE WHEN a.name = N''implicit_transaction'' THEN 1 ELSE 0 END END)
+					OVER (PARTITION BY m.session_id) AS implicit_tran,
 				ROW_NUMBER() OVER (PARTITION BY m.session_id
 					ORDER BY a.transaction_begin_time,a.transaction_id) AS ordinal
 			FROM (
@@ -72,7 +111,6 @@ BEGIN
 		),
 		resource_locks AS (
 			SELECT g.session_id,g.database_id,g.is_database_lock,g.object_id,
-				SUM(g.request_count) AS lock_count,
 				N''['' + STRING_AGG(CONVERT(nvarchar(max),CONCAT(
 					N''{"resource_type":"'',STRING_ESCAPE(g.resource_type,''json''),
 					N''","resource_id":'',CASE WHEN g.resource_id IS NULL THEN N''null''
@@ -87,7 +125,7 @@ BEGIN
 			GROUP BY g.session_id,g.database_id,g.is_database_lock,g.object_id
 		),
 		database_locks AS (
-			SELECT r.session_id,r.database_id,SUM(r.lock_count) AS lock_count,
+			SELECT r.session_id,r.database_id,
 				COALESCE(MAX(CASE WHEN r.is_database_lock = 1 THEN r.locks END),N''[]'') AS locks,
 				COALESCE(N''['' + STRING_AGG(CASE WHEN r.is_database_lock = 0
 					THEN CONVERT(nvarchar(max),N''{"object_id":''
@@ -98,7 +136,7 @@ BEGIN
 			GROUP BY r.session_id,r.database_id
 		),
 		lock_info AS (
-			SELECT d.session_id,SUM(d.lock_count) AS lock_count,
+			SELECT d.session_id,
 				N''{"databases":['' + STRING_AGG(CONVERT(nvarchar(max),CONCAT(
 					N''{"database_id":'',COALESCE(CONVERT(nvarchar(12),d.database_id),N''null''),
 					N'',"database_name":'',CASE WHEN DB_NAME(d.database_id) IS NULL THEN N''null''
@@ -107,6 +145,14 @@ BEGIN
 					COLLATE DATABASE_DEFAULT,N'','') + N'']}'' AS locks
 			FROM database_locks d
 			GROUP BY d.session_id
+		)'
+
+	IF @find_block_leaders = 1
+		SET @ctes = @ctes + CASE WHEN @ctes = N'' THEN N'' ELSE N',' END + N'
+		blocking_info AS (
+			SELECT blocking_session_id,COUNT(*) AS blocked_session_count
+			FROM OPENJSON(@blocking_pairs) WITH (blocking_session_id int)
+			GROUP BY blocking_session_id
 		)'
 
 	SET @sql = CASE WHEN @ctes = N'' THEN N'' ELSE N';WITH ' + @ctes END + N'
@@ -124,16 +170,14 @@ BEGIN
 					ELSE r.statement_end_offset END-r.statement_start_offset)/2)+1) END AS sql_text
 		, s.login_name
 		, r.wait_type + '':'' + CONVERT(varchar(20),r.wait_time) AS wait_info
-		, NULLIF(CASE WHEN r.session_id IS NULL THEN s.cpu_time ELSE r.cpu_time END,-1) AS cpu
+		, CAST(NULL AS bigint) AS CPU
 		, r.blocking_session_id
-		, CASE WHEN r.session_id IS NULL THEN s.logical_reads ELSE r.logical_reads END AS reads
-		, CASE WHEN r.session_id IS NULL THEN s.writes ELSE r.writes END AS writes
-		, CASE WHEN r.session_id IS NULL THEN s.reads ELSE r.reads END AS physical_reads
+		, CAST(NULL AS bigint) AS reads
+		, CAST(NULL AS bigint) AS writes
+		, CAST(NULL AS bigint) AS physical_reads
 		, COALESCE(r.status,s.status) AS status
 		, s.open_transaction_count AS open_tran_count
-		, r.percent_complete
-		, CAST(NULL AS decimal(9,2)) AS estimated_percent_complete
-		, CAST(NULL AS datetime) AS eta_time
+		, CAST(NULL AS real) AS percent_complete
 		, s.host_name
 		, DB_NAME(COALESCE(r.database_id,s.database_id)) AS database_name
 		, s.program_name
@@ -143,19 +187,25 @@ BEGIN
 		, r.query_plan_hash
 		, r.query_hash
 		, @collection_time AS collection_time
-		, r.dist_statement_id
-		, s.status AS session_status
-		, ' + CASE WHEN @get_transaction_info = 1 THEN N'tx.transaction_id'
-			ELSE N'r.transaction_id' END + N' AS transaction_id
 		, ' + CASE WHEN @get_transaction_info = 1 THEN N'tx.tran_start_time'
 			ELSE N'CAST(NULL AS datetime)' END + N' AS tran_start_time
-		, ' + CASE WHEN @get_transaction_info = 1 THEN N'CASE WHEN tx.tran_start_time > @collection_time THEN CONVERT(bigint,0)
-				ELSE DATEDIFF_BIG(millisecond,tx.tran_start_time,@collection_time) END'
-			ELSE N'CAST(NULL AS bigint)' END + N' AS tran_elapsed_time_ms
-		, ' + CASE WHEN @get_locks = 1 THEN N'COALESCE(lk.lock_count,CONVERT(bigint,0))'
-			ELSE N'CAST(NULL AS bigint)' END + N' AS lock_count
 		, ' + CASE WHEN @get_locks = 1 THEN N'COALESCE(lk.locks,N''{"databases":[]}'')'
 			ELSE N'CAST(NULL AS nvarchar(max))' END + N' AS locks
+		, ' + CASE WHEN @get_transaction_info = 1 THEN
+			N'CASE tx.implicit_tran WHEN 1 THEN N''ON'' WHEN 0 THEN N''OFF'' END'
+			ELSE N'CAST(NULL AS nvarchar(3))' END + N' AS implicit_tran
+		, ' + CASE WHEN @find_block_leaders = 1 THEN N'COALESCE(bk.blocked_session_count,0)'
+			ELSE N'CAST(NULL AS int)' END + N' AS blocked_session_count
+		, ' + CASE WHEN @get_additional_info = 1 THEN N'JSON_OBJECT(
+			''text_size'':s.text_size,''language'':s.language,''date_format'':s.date_format,
+			''date_first'':s.date_first,''quoted_identifier'':s.quoted_identifier,''arithabort'':s.arithabort,
+			''ansi_null_dflt_on'':s.ansi_null_dflt_on,''ansi_defaults'':s.ansi_defaults,
+			''ansi_warnings'':s.ansi_warnings,''ansi_padding'':s.ansi_padding,''ansi_nulls'':s.ansi_nulls,
+			''concat_null_yields_null'':s.concat_null_yields_null,
+			''transaction_isolation_level'':s.transaction_isolation_level,
+			''lock_timeout'':s.lock_timeout,''deadlock_priority'':s.deadlock_priority,
+			''command_type'':r.command)'
+			ELSE N'CAST(NULL AS nvarchar(max))' END + N' AS additional_info
 	FROM sys.dm_exec_sessions s
 	LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
 	' + CASE WHEN @can_read_connections = 1 THEN
@@ -173,6 +223,8 @@ BEGIN
 		N'LEFT JOIN transaction_info tx ON tx.session_id = s.session_id AND tx.ordinal = 1' ELSE N'' END + N'
 	' + CASE WHEN @get_locks = 1 THEN
 		N'LEFT JOIN lock_info lk ON lk.session_id = s.session_id' ELSE N'' END + N'
+	' + CASE WHEN @find_block_leaders = 1 THEN
+		N'LEFT JOIN blocking_info bk ON bk.blocking_session_id = s.session_id' ELSE N'' END + N'
 	WHERE s.session_id <> @@SPID AND s.is_user_process = 1
 		AND (s.program_name IS NULL OR s.program_name <> ''QueryInsights'')
 		AND (r.session_id IS NOT NULL OR @show_sleeping_spids = 2
@@ -180,8 +232,10 @@ BEGIN
 	ORDER BY COALESCE(r.start_time,s.last_request_end_time,s.login_time),s.session_id,r.request_id'
 
 	SET @collection_time = GETDATE()
-	EXEC sys.sp_executesql @sql, N'@show_sleeping_spids tinyint, @collection_time datetime',
-		@show_sleeping_spids = @show_sleeping_spids, @collection_time = @collection_time
+	EXEC sys.sp_executesql @sql,
+		N'@show_sleeping_spids tinyint, @collection_time datetime, @blocking_pairs nvarchar(max)',
+		@show_sleeping_spids = @show_sleeping_spids, @collection_time = @collection_time,
+		@blocking_pairs = @blocking_pairs
 END
 GO
 

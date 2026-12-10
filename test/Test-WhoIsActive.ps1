@@ -97,7 +97,7 @@ function Assert-Condition {
 }
 
 function Assert-LockJson {
-    param($Row)
+    param($Row, [long]$ExpectedCount = -1)
     Assert-Condition ($Row.locks -is [string]) 'Enabled lock collection must return JSON, including when there are no locks.'
     $document = ConvertFrom-Json -InputObject $Row.locks -Depth 64 -ErrorAction Stop
     [long]$total = 0
@@ -109,7 +109,9 @@ function Assert-LockJson {
             $total += $group.request_count
         }
     }
-    Assert-Condition ($total -eq $Row.lock_count) 'JSON request counts must add up to lock_count.'
+    if ($ExpectedCount -ge 0) {
+        Assert-Condition ($total -eq $ExpectedCount) 'JSON request counts must match the expected number of lock requests.'
+    }
     return $document
 }
 
@@ -170,11 +172,19 @@ try {
     Write-Host 'PASS: installed and local procedure definitions match.'
 
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
+    $expectedColumns = @(
+        'dd hh:mm:ss.mss','session_id','sql_text','login_name','wait_info','CPU',
+        'blocking_session_id','reads','writes','physical_reads','status','open_tran_count',
+        'percent_complete','host_name','database_name','program_name','start_time',
+        'login_time','request_id','query_plan_hash','query_hash','collection_time',
+        'tran_start_time','locks','implicit_tran','blocked_session_count','additional_info'
+    )
+    Assert-Condition (($rows.Columns.ColumnName -join ',') -ceq ($expectedColumns -join ',')) 'Output must contain the supported Adam columns and valid inherited identifiers, without ETA.'
     Assert-Condition ($rows.Select("session_id = $monitorId").Count -eq 0) 'Monitor must exclude itself.'
     Assert-Condition ($rows.Select("session_id = $blockerId OR session_id = $waiterId").Count -eq 0) 'Default output must exclude ordinary idle sessions.'
-    Assert-Condition ($rows.Select('estimated_percent_complete IS NOT NULL OR eta_time IS NOT NULL').Count -eq 0) 'Historical estimates must stay disabled.'
-    Assert-Condition ($rows.Select('cpu = -1').Count -eq 0) 'Unavailable CPU must be NULL.'
-    Write-Host 'PASS: default output and disabled estimates.'
+    Assert-Condition ($rows.Select('cpu IS NOT NULL OR reads IS NOT NULL OR writes IS NOT NULL OR physical_reads IS NOT NULL OR percent_complete IS NOT NULL').Count -eq 0) 'Front-end output must not claim distributed execution metrics.'
+    Assert-Condition ($rows.Select('implicit_tran IS NOT NULL OR blocked_session_count IS NOT NULL OR additional_info IS NOT NULL').Count -eq 0) 'Optional front-end diagnostics must be NULL when disabled.'
+    Write-Host 'PASS: default schema and front-end-only diagnostics.'
 
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 2'
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'All-session mode must include the first idle connection exactly once.'
@@ -182,7 +192,8 @@ try {
     Write-Host 'PASS: all-session mode, without duplicate sessions.'
 
     foreach ($arguments in @('@show_sleeping_spids = 3','@show_sleeping_spids = NULL',
-        '@get_transaction_info = NULL','@get_locks = NULL')) {
+        '@get_transaction_info = NULL','@get_locks = NULL',
+        '@find_block_leaders = NULL','@get_additional_info = NULL')) {
         $rejected = $false
         try { Invoke-Statement $monitor "EXEC dbo.sp_WhoIsActive $arguments" }
         catch [System.Data.Odbc.OdbcException] {
@@ -220,10 +231,10 @@ DECLARE @probe_session_id int = $blockerId;
 DECLARE @probe_object_id bigint = $fixtureId;
 DECLARE @description nvarchar(256) = N'quote" backslash\' + NCHAR(10) + NCHAR(9) + NCHAR(381);
 ;WITH $lockCtes
-SELECT @description AS expected_description,lock_count,locks FROM lock_info;
+SELECT @description AS expected_description,locks FROM lock_info;
 "@
     $serialized = Invoke-Query $monitor $serializationSql
-    $document = Assert-LockJson $serialized.Rows[0]
+    $document = Assert-LockJson $serialized.Rows[0] -ExpectedCount 5
     Assert-Condition ($document.databases.Count -eq 2) 'Lock JSON must keep separate databases.'
     $object = @($document.databases | ForEach-Object { $_.objects } | Where-Object object_id -eq $fixtureId)
     Assert-Condition ($object.Count -eq 1 -and $object[0].locks.Count -eq 1 -and $object[0].locks[0].request_count -eq 2) 'Equivalent lock requests must be grouped with a request count.'
@@ -246,27 +257,52 @@ CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(n)
 '@
     $largeCtes = $serializer.Groups['ctes'].Value.Replace("''","'").Replace(
         'FROM sys.dm_tran_locks l',"FROM ($largeSource) l")
-    $serialized = Invoke-Query $monitor "DECLARE @probe_session_id int = $blockerId; ;WITH $largeCtes SELECT lock_count,locks FROM lock_info"
-    $null = Assert-LockJson $serialized.Rows[0]
-    Assert-Condition ($serialized.Rows[0].locks.Length -gt 8000 -and $serialized.Rows[0].lock_count -eq 100) 'Large lock documents must not truncate or lose resource groups.'
+    $serialized = Invoke-Query $monitor "DECLARE @probe_session_id int = $blockerId; ;WITH $largeCtes SELECT locks FROM lock_info"
+    $null = Assert-LockJson $serialized.Rows[0] -ExpectedCount 100
+    Assert-Condition ($serialized.Rows[0].locks.Length -gt 8000) 'Large lock documents must not truncate.'
     Write-Host 'PASS: production JSON serializer above 8 KB.'
 
     # Execute controlled copies of the production body; never install these DMV fixtures.
     $bodyMatch = [regex]::Match($source,'(?s)\bAS\s+BEGIN\s*(?<body>.*)\r?\nEND\s*\r?\nGO')
     Assert-Condition $bodyMatch.Success 'The production body must be located for controlled DMV fixtures.'
-    $body = $bodyMatch.Groups['body'].Value
+    $body = "DECLARE @find_block_leaders bit=0,@get_additional_info bit=0;`n" + $bodyMatch.Groups['body'].Value
     $emptyBody = $body.Replace('FROM sys.dm_tran_locks l','FROM sys.dm_tran_locks l WHERE 1=0')
     $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=0,@get_locks bit=1; " + $emptyBody)
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'Empty-lock fixture must include the idle test actor.'
     foreach ($row in $rows.Rows) {
-        Assert-Condition ($row.lock_count -eq 0 -and $row.locks -ceq '{"databases":[]}') 'An empty lock source must produce zero and an empty databases array.'
+        Assert-Condition ($row.locks -ceq '{"databases":[]}') 'An empty lock source must produce an empty databases array.'
     }
     Write-Host 'PASS: production projection with no visible locks.'
 
-    $cpuBody = $body.Replace('s.cpu_time','CONVERT(int,-1)').Replace('r.cpu_time','CONVERT(int,-1)')
-    $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=0,@get_locks bit=0; " + $cpuBody)
-    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1 -and $rows.Select('cpu IS NOT NULL').Count -eq 0) 'Unavailable request/session CPU must deterministically become NULL.'
-    Write-Host 'PASS: injected CPU sentinels normalize to NULL.'
+    $edgeSource = @"
+FROM (VALUES
+    (10001,$blockerId),(10002,10001),(10003,$blockerId),(10003,$blockerId),
+    ($blockerId,10002),(10004,$waiterId),(10005,10005),(10006,-5)
+) requests(session_id,blocking_session_id)
+WHERE blocking_session_id > 0 AND session_id <> blocking_session_id
+"@
+    $blockingBody = $body.Replace('@find_block_leaders bit=0','@find_block_leaders bit=1').Replace(
+        'FROM sys.dm_exec_requests WHERE blocking_session_id > 0 AND session_id <> blocking_session_id',$edgeSource)
+    $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=0,@get_locks bit=0; " + $blockingBody)
+    Assert-Condition ($rows.Select("session_id = $blockerId")[0].blocked_session_count -eq 3) 'Block leaders must count distinct direct and indirect descendants without counting themselves in a cycle.'
+    Assert-Condition ($rows.Select("session_id = $waiterId")[0].blocked_session_count -eq 1) 'Separate blocking chains must stay separate.'
+    Write-Host 'PASS: transitive blocking counts, branches, duplicates, cycles, and independent chains.'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 2, @get_additional_info = 1'
+    $idle = $rows.Select("session_id = $blockerId")[0]
+    $info = ConvertFrom-Json -InputObject $idle.additional_info -ErrorAction Stop
+    $settings = (Invoke-Query $blocker 'SELECT text_size,language,date_format,date_first,transaction_isolation_level,lock_timeout FROM sys.dm_exec_sessions WHERE session_id=@@SPID').Rows[0]
+    foreach ($name in 'text_size','language','date_format','date_first','transaction_isolation_level','lock_timeout') {
+        Assert-Condition ($info.$name -eq $settings.$name) "Additional info must match the session setting: $name"
+    }
+    Assert-Condition ($null -eq $info.command_type) 'Idle sessions must not inherit a request command.'
+    Assert-Condition ($null -eq $info.PSObject.Properties['row_count']) 'Additional info must not expose execution row counts.'
+    $escapedBody = $body.Replace('@get_additional_info bit=0','@get_additional_info bit=1').Replace(
+        "''language'':s.language","''language'':NCHAR(34)+NCHAR(92)+NCHAR(10)+NCHAR(381)")
+    $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=0,@get_locks bit=0; " + $escapedBody)
+    $info = ConvertFrom-Json -InputObject $rows.Select("session_id = $blockerId")[0].additional_info -ErrorAction Stop
+    Assert-Condition ($info.language -ceq ([string][char]34+[char]92+[char]10+[char]381)) 'Additional info must escape quotes, backslashes, control characters, and Unicode.'
+    Write-Host 'PASS: front-end session settings, idle command, and JSON escaping.'
 
     $transactionCte = [regex]::Match($source,"(?s)IF @get_transaction_info = 1\s+SET @ctes = N'(?<ctes>(?:''|[^'])*)'")
     Assert-Condition $transactionCte.Success 'The production transaction CTE must be located for the transaction fixture.'
@@ -276,19 +312,20 @@ CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(n)
         'FROM sys.dm_tran_session_transactions',"FROM (SELECT $blockerId AS session_id,CONVERT(bigint,100) AS transaction_id) sessions").Replace(
         'INNER JOIN sys.dm_tran_active_transactions a',@'
 INNER JOIN (VALUES
-    (CONVERT(bigint,100),DATEADD(minute,-2,@collection_time)),
-    (CONVERT(bigint,200),DATEADD(minute,-1,@collection_time))
-) a(transaction_id,transaction_begin_time)
+    (CONVERT(bigint,100),DATEADD(minute,-2,@collection_time),N''user_transaction'',1),
+    (CONVERT(bigint,200),DATEADD(minute,-1,@collection_time),N''implicit_transaction'',1)
+) a(transaction_id,transaction_begin_time,name,transaction_type)
 '@)
-        $transactionBody = $body.Replace($transactionCte.Groups['ctes'].Value,$fakeTransactions).Replace(
-            'r.transaction_id',"CONVERT(bigint,$requestTransactionId)")
+        $transactionBody = $body.Replace($transactionCte.Groups['ctes'].Value,$fakeTransactions)
         $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=2,@get_transaction_info bit=1,@get_locks bit=0; " + $transactionBody)
         $idle = @($rows.Select("session_id = $blockerId"))
         Assert-Condition ($idle.Count -eq 1) 'The transaction fixture must include its idle actor exactly once.'
         $idle = $idle[0]
-        Assert-Condition ($idle.transaction_id -eq 100 -and $idle.tran_start_time -eq $idle.collection_time.AddMinutes(-2) -and $idle.tran_elapsed_time_ms -eq 120000) 'Transaction ID and age must describe the same oldest transaction, not a different request transaction.'
+        Assert-Condition ($idle.tran_start_time -eq $idle.collection_time.AddMinutes(-2)) 'Transaction start must describe the oldest mapped transaction, not a different request transaction.'
+        $expectedImplicit = if ($requestTransactionId -eq 200) { 'ON' } else { 'OFF' }
+        Assert-Condition ($idle.implicit_tran -eq $expectedImplicit) 'Implicit transaction detection must include all mapped transactions and exclude unmapped transactions.'
     }
-    Write-Host 'PASS: transaction identity and start time stay paired with multiple mapped transactions.'
+    Write-Host 'PASS: oldest transaction start time with multiple mapped transactions.'
 
     # Keep a real transaction idle while the separate monitor connection observes it.
     Invoke-Statement $blocker "BEGIN TRAN; DECLARE @touch int; SELECT TOP(1) @touch = 1 FROM $fixture;"
@@ -298,7 +335,8 @@ INNER JOIN (VALUES
     foreach ($sleepingMode in @(1,2)) {
         $rows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=$sleepingMode,@get_transaction_info bit=1,@get_locks bit=1; " + $noConnectionsBody)
         $idle = @($rows.Select("session_id = $blockerId"))
-        Assert-Condition ($idle.Count -eq 1 -and $idle[0].sql_text -is [DBNull] -and $idle[0].tran_start_time -is [datetime] -and $idle[0].lock_count -ge 0) 'Unavailable connection metadata must preserve the idle transaction and optional diagnostics with NULL SQL text.'
+        Assert-Condition ($idle.Count -eq 1 -and $idle[0].sql_text -is [DBNull] -and $idle[0].tran_start_time -is [datetime]) 'Unavailable connection metadata must preserve the idle transaction and optional diagnostics with NULL SQL text.'
+        $null = Assert-LockJson $idle[0]
     }
     Write-Host 'PASS: idle diagnostics without connection metadata (simulated capability, not a permission test).'
 
@@ -307,7 +345,7 @@ INNER JOIN (VALUES
     Assert-Condition ($idle.Count -eq 1) 'Default output must include an idle session with an open transaction.'
     Assert-Condition ($idle[0].status -eq 'sleeping' -and $idle[0].open_tran_count -gt 0) 'Idle transaction must have sleeping status and a positive transaction count.'
     Assert-Condition ($idle[0].sql_text -is [string] -and $idle[0].sql_text.Contains($fixtureName)) 'Idle transaction must show its last batch.'
-    Assert-Condition ($idle[0].request_id -is [DBNull] -and $idle[0].dist_statement_id -is [DBNull]) 'Idle session must not inherit request identifiers.'
+    Assert-Condition ($idle[0].request_id -is [DBNull]) 'Idle session must not inherit a request identifier.'
     Assert-Condition ($idle[0].tran_start_time -is [DBNull] -and $idle[0].locks -is [DBNull]) 'Optional diagnostics must be NULL when disabled.'
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 0'
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Active-only mode must exclude idle transactions.'
@@ -318,20 +356,31 @@ INNER JOIN (VALUES
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1'
     $idle = @($rows.Select("session_id = $blockerId"))
     Assert-Condition ($idle.Count -eq 1 -and $idle[0].tran_start_time -is [datetime] -and $idle[0].locks -is [DBNull]) 'Transaction-only mode must work without lock collection.'
+    Assert-Condition ($idle[0].implicit_tran -eq 'OFF') 'An explicit user transaction must report implicit_tran OFF.'
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_locks = 1'
     $idle = @($rows.Select("session_id = $blockerId"))
-    Assert-Condition ($idle.Count -eq 1 -and $idle[0].lock_count -gt 0 -and $idle[0].tran_start_time -is [DBNull]) 'Lock-only mode must work without transaction collection.'
+    Assert-Condition ($idle.Count -eq 1 -and $idle[0].tran_start_time -is [DBNull]) 'Lock-only mode must work without transaction collection.'
+    $null = Assert-LockJson $idle[0]
     Write-Host 'PASS: independent optional diagnostic modes.'
 
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1'
     $idle = @($rows.Select("session_id = $blockerId"))
     Assert-Condition ($idle.Count -eq 1) 'Diagnostic joins must not duplicate the idle session.'
-    Assert-Condition ($idle[0].tran_start_time -is [datetime] -and $idle[0].tran_elapsed_time_ms -ge 0) 'Transaction start and age must be available.'
-    Assert-Condition ($idle[0].transaction_id -isnot [DBNull]) 'Idle transaction must have a transaction ID.'
-    Assert-Condition ($idle[0].lock_count -ge 0) 'Lock diagnostics must return a count for the idle transaction.'
+    Assert-Condition ($idle[0].tran_start_time -is [datetime]) 'Transaction start must be available.'
     foreach ($row in $rows.Rows) { $null = Assert-LockJson $row }
-    Write-Host 'PASS: transaction start, transaction ID, and lock count.'
+    Write-Host 'PASS: transaction start and lock details.'
     Invoke-Statement $blocker 'ROLLBACK'
+
+    try {
+        Invoke-Statement $blocker "SET IMPLICIT_TRANSACTIONS ON; DECLARE @touch int; SELECT TOP(1) @touch = 1 FROM $fixture;"
+        $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1'
+        $idle = @($rows.Select("session_id = $blockerId"))
+        Assert-Condition ($idle.Count -eq 1 -and $idle[0].implicit_tran -eq 'ON') 'A real implicit transaction must report implicit_tran ON.'
+    }
+    finally {
+        Invoke-Statement $blocker 'IF @@TRANCOUNT > 0 ROLLBACK; SET IMPLICIT_TRANSACTIONS OFF;'
+    }
+    Write-Host 'PASS: explicit and implicit transaction identification.'
 
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Idle session must disappear after rollback.'
@@ -353,7 +402,7 @@ INNER JOIN (VALUES
     $pollTimer = [System.Diagnostics.Stopwatch]::StartNew()
     while ($pollTimer.Elapsed.TotalSeconds -lt 30) {
         Start-Sleep -Milliseconds 250
-        $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1'
+        $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1, @find_block_leaders = 1, @get_additional_info = 1'
         $waiting = @($rows.Select("session_id = $waiterId"))
         if ($waiting.Count -eq 1 -and $waiting[0].blocking_session_id -eq $blockerId) {
             $blocked = $true
@@ -372,10 +421,13 @@ INNER JOIN (VALUES
     }
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'Sleeping blocker must remain visible alongside the blocked request.'
     $leader = $rows.Select("session_id = $blockerId")[0]
+    Assert-Condition ($leader.blocked_session_count -ge 1) 'The real sleeping blocker must count its blocked waiter.'
+    $waitingInfo = ConvertFrom-Json -InputObject $waiting[0].additional_info -ErrorAction Stop
+    Assert-Condition ($waitingInfo.command_type -eq 'ALTER TABLE') 'Additional info must identify the blocked request command.'
     $leaderLocks = Assert-LockJson $leader
     $fixtureObjects = @($leaderLocks.databases | ForEach-Object { $_.objects } | Where-Object object_id -eq $fixtureId)
-    Assert-Condition ($leader.lock_count -gt 0 -and $fixtureObjects.Count -eq 1) 'Sleeping blocker JSON must identify the fixture object.'
-    Assert-Condition ($waiting[0].request_id -isnot [DBNull] -and $waiting[0].dist_statement_id -is [guid]) 'Active blocked request must retain its identifiers.'
+    Assert-Condition ($fixtureObjects.Count -eq 1) 'Sleeping blocker JSON must identify the fixture object.'
+    Assert-Condition ($waiting[0].request_id -isnot [DBNull]) 'Active blocked request must retain its request identifier.'
     Assert-Condition ($waiting[0].sql_text -is [string] -and $waiting[0].sql_text.Contains($fixtureName)) 'Blocked SQL text must identify the fixture.'
     $offsetRows = Invoke-Query $monitor "SELECT statement_start_offset,statement_end_offset FROM sys.dm_exec_requests WHERE session_id = $waiterId"
     Assert-Condition ($offsetRows.Rows.Count -eq 1) 'The blocked test request must remain visible for offset validation.'
@@ -384,8 +436,7 @@ INNER JOIN (VALUES
         Assert-Condition ($waiting[0].sql_text.TrimStart().StartsWith('ALTER TABLE ') -and -not $waiting[0].sql_text.Contains('WhoIsActiveOffsetMarker')) 'Statement slicing must select the exact ALTER start after the supplementary Unicode marker.'
     }
     $rawLocks = Invoke-Query $monitor "SELECT COUNT_BIG(*) AS lock_count FROM sys.dm_tran_locks WHERE request_session_id = $waiterId"
-    $null = Assert-LockJson $waiting[0]
-    Assert-Condition ($waiting[0].lock_count -eq $rawLocks.Rows[0].lock_count) 'Blocked-request lock count must match the source DMV.'
+    $null = Assert-LockJson $waiting[0] -ExpectedCount $rawLocks.Rows[0].lock_count
     Write-Host 'PASS: real blocking, sleeping blocker, active request IDs, and source lock count.'
 
     Invoke-Statement $blocker 'ROLLBACK'
