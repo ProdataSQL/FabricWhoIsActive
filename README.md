@@ -25,6 +25,15 @@ Features:
 - the running procedure's name (`sql_command`), full batch text, and built-in help (2.1)
 - `sp_whowasactive`, a companion procedure for query history: what ran, failed, or was running at a given time (2.1)
 
+![sp_whowasactive results on a Fabric Warehouse: a nightly load with succeeded and failed steps, a dashboard query, and a blocked schema change still running](images/sp_whowasactive-demo.png)
+
+*`sp_whowasactive` on a Fabric Warehouse. A nightly load ran: its steps show real CPU
+and row counts, and `sql_command` shows the procedure call (with its parameters) behind
+each step. One step failed with error 245. A dashboard query ran alongside. Row 1 is a
+schema change that is still running, blocked by session 173. QueryInsights hasn't
+recorded it yet, so it comes from the [`sp_whoisactive` log](#sp_whowasactive-query-history-21)
+with status `Logged`.*
+
 ## V2 changes: column consolidation
 
 V2 uses the familiar sp_WhoIsActive column names and focuses live diagnostics on
@@ -382,7 +391,8 @@ run: finished statements from the warehouse's QueryInsights history
 (`queryinsights.exec_requests_history`), with the same conventions for filters, sort
 order, logging and help. Where a column means the same thing, it has the same name as
 in `sp_whoisactive`, such as `dd hh:mm:ss.mss`, `session_id`, `sql_text`,
-`query_hash` and `dist_statement_id`.
+`query_hash` and `dist_statement_id`. The [screenshot at the top](#fabric-whoisactive)
+shows a typical result.
 
 ```sql
 -- What ran in the last hour.
