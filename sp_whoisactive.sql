@@ -1,4 +1,4 @@
-/****** Object:  StoredProcedure [dbo].[sp_whoisactive]    Version: 2.1.0 (2026-12-11) ******/
+/****** Object:  StoredProcedure [dbo].[sp_whoisactive]    Version: 2.1.1 (2026-12-11) ******/
 SET ANSI_NULLS ON
 GO
 
@@ -7,7 +7,7 @@ GO
 /*********************************************************************************************
 Fabric sp_whoisactive by Bob Duffy. bob@prodata.ie
 
-Version: 2.1.0 (2026-12-11)
+Version: 2.1.1 (2026-12-11)
 Releases and upgrade notes: https://github.com/ProdataSQL/FabricWhoIsActive/releases
 
 This is based on the SqlDbEngine sp_WhoIsActive 
@@ -188,7 +188,7 @@ BEGIN
 	[dd hh:mm:ss.mss] varchar(30) NULL,
 	[session_id] smallint NULL,
 	[sql_text] varchar(max) NULL,
-	[login_name] varchar(128) NULL,
+	[login_name] varchar(512) NULL,
 	[wait_info] varchar(100) NULL,
 	[CPU] bigint NULL,
 	[blocking_session_id] smallint NULL,
@@ -199,9 +199,9 @@ BEGIN
 	[open_tran_count] int NULL,
 	[percent_complete] real NULL,
 	[eta_time] datetime2(3) NULL,
-	[host_name] varchar(128) NULL,
-	[database_name] varchar(128) NULL,
-	[program_name] varchar(128) NULL,
+	[host_name] varchar(512) NULL,
+	[database_name] varchar(512) NULL,
+	[program_name] varchar(512) NULL,
 	[start_time] datetime2(3) NULL,
 	[login_time] datetime2(3) NULL,
 	[request_id] int NULL,

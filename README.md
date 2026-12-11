@@ -184,6 +184,22 @@ so keep the 31 column names that `@return_schema` creates. Each call's rows shar
 statement says `<table_name>`. Logging needs `INSERT` permission on the table, as well as
 the usual DMV access. A call with nothing to log (no matching rows) inserts nothing.
 
+> **Log tables created with 2.1.0:** 2.1.1 widens `login_name`, `host_name`,
+> `database_name` and `program_name` from `varchar(128)` to `varchar(512)`. In a UTF-8
+> warehouse, `varchar(128)` holds 128 bytes rather than 128 characters, so a long name
+> with accented or other non-ASCII characters could make logging fail (error 2628).
+> Fabric can widen an existing table in place:
+>
+> ```sql
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN login_name varchar(512) NULL;
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN host_name varchar(512) NULL;
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN database_name varchar(512) NULL;
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN program_name varchar(512) NULL;
+> ```
+>
+> Tables created by `sp_whowasactive @return_schema` change the same way, from
+> `varchar(256)`, for `login_name`, `database_name` and `program_name`.
+
 The log grows with every call, so remove old rows on a schedule, for example
 `DELETE FROM dbo.whoisactive_log WHERE collection_time < DATEADD(day, -30, GETDATE());`.
 To review it, query it like any table:
@@ -194,7 +210,7 @@ SELECT collection_time, session_id, [dd hh:mm:ss.mss], blocking_session_id,
     login_name, program_name, sql_command, sql_text
 FROM dbo.whoisactive_log
 WHERE collection_time > DATEADD(day, -1, GETDATE())
-    AND (blocking_session_id IS NOT NULL OR [dd hh:mm:ss.mss] >= '00 00:10:00.000')
+    AND (blocking_session_id > 0 OR [dd hh:mm:ss.mss] >= '00 00:10:00.000')
     AND request_id IS NOT NULL
 ORDER BY collection_time, session_id;
 ```
@@ -446,9 +462,9 @@ more than a day before the window are not included, which keeps the scan short.
 | `@status` | `''` | `Succeeded`, `Failed`, `Canceled`, or `Logged` (see below) |
 | `@show_system_spids`, `@show_procedural` | `0` | See above |
 | `@group_by_query` | `0` | One row per `query_hash`: runs, failed and canceled runs, average, minimum, maximum and total duration, total CPU, data scanned, and the latest run's details |
-| `@get_resource_info` | `1` | CPU, data scanned, `row_count` and `result_cache_hit` |
+| `@get_resource_info` | `1` | CPU, data scanned, `row_count` and `result_cache_hit`; `0` returns them as `NULL`, also in the grouped totals |
 | `@get_outer_command` | `0` | `sql_command` shows the procedure call that ran the statement, with its parameter values |
-| `@get_session_info` | `0` | Session start time and settings. QueryInsights records a session only after it disconnects, so these are `NULL` for sessions still connected. |
+| `@get_session_info` | `0` | Session start time and settings. QueryInsights records a session only after it disconnects, so both `session_start_time` and `additional_info` are `NULL` for sessions still connected. |
 | `@whoisactive_log` | `''` | A `sp_whoisactive` log table: adds blocking and waits captured live, and statements not in history yet (see below) |
 | `@sort_order`, `@top` | `''`, `1000` | As in `sp_whoisactive` |
 | `@destination_table`, `@return_schema`, `@schema`, `@help` | | As in `sp_whoisactive` |
@@ -599,6 +615,10 @@ parameters. It runs a small labelled workload, including a statement blocked whi
 `-HistoryTimeoutMinutes`, default 20), so a run usually takes 2 to 15 minutes. It
 needs Contributor or higher on the workspace and `dbo.sp_whoisactive` installed, and
 drops its own `dbo.WhoWasActive_*` objects afterwards.
+
+`test\Test-CleanupGuards.ps1` needs no database. It runs `Test-WhoWasActive.ps1`'s
+cleanup block with failures injected, and checks that the original test failure is
+still the one reported and that the remaining cleanup still runs.
 
 ## Sample workload
 

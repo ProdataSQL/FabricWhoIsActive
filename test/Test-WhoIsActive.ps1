@@ -331,12 +331,36 @@ try {
         Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = '$Database.dbo.$logName'"
         $logged = Invoke-Query $monitor "SELECT COUNT(DISTINCT collection_time) AS snapshots,SUM(CASE WHEN session_id = $blockerId THEN 1 ELSE 0 END) AS blocker_rows,SUM(CASE WHEN session_id = $blockerId AND sql_command IS NOT NULL AND locks LIKE '{%' THEN 1 ELSE 0 END) AS detailed_rows FROM dbo.$logName"
         Assert-Condition ($logged.Rows[0].snapshots -eq 2 -and $logged.Rows[0].blocker_rows -eq 2 -and $logged.Rows[0].detailed_rows -eq 1) 'Each @destination_table call must log one snapshot with its optional columns.'
+
+        # 128 two-byte UTF-8 characters: 256 bytes, which the log columns must hold (issue #14).
+        $unicodeName = [string]::new([char]0x00E9,128)
+        if ($UseAzLogin) {
+            $unicodeBuilder = [System.Data.SqlClient.SqlConnectionStringBuilder]::new($builder.ConnectionString)
+            $unicodeBuilder['Application Name'] = $unicodeName
+            $unicodeBuilder['Workstation ID'] = $unicodeName
+            $unicodeConnection = [System.Data.SqlClient.SqlConnection]::new($unicodeBuilder.ConnectionString)
+            $unicodeConnection.AccessToken = $accessToken
+        }
+        else {
+            $unicodeBuilder = [System.Data.Odbc.OdbcConnectionStringBuilder]::new($builder.ConnectionString)
+            $unicodeBuilder['APP'] = $unicodeName
+            $unicodeBuilder['WSID'] = $unicodeName
+            $unicodeConnection = [System.Data.Odbc.OdbcConnection]::new($unicodeBuilder.ConnectionString)
+        }
+        try {
+            $unicodeConnection.Open()
+            $unicodeId = [int](Invoke-Query $unicodeConnection 'SELECT @@SPID AS session_id').Rows[0].session_id
+            Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @filter_type = 'session', @filter = '$unicodeId', @destination_table = 'dbo.$logName'"
+            $roundTrip = Invoke-Query $monitor "SELECT program_name, host_name FROM dbo.$logName WHERE session_id = $unicodeId"
+            Assert-Condition ($roundTrip.Rows.Count -eq 1 -and $roundTrip.Rows[0].program_name -ceq $unicodeName -and $roundTrip.Rows[0].host_name -ceq $unicodeName) 'A 128-character Unicode program and host name must log and read back exactly.'
+        }
+        finally { $unicodeConnection.Dispose() }
     }
     finally {
         try { Invoke-Statement $monitor "DROP TABLE IF EXISTS dbo.$logName" }
         catch { $cleanupFailures.Add("Possible orphaned log table dbo.${logName}: $_") }
     }
-    Write-Host 'PASS: return schema and logging snapshots to a table.'
+    Write-Host 'PASS: return schema, logging snapshots to a table, and long Unicode names.'
 
     $createAttempted = $true
     Invoke-Statement $monitor "CREATE TABLE $fixture (id int NOT NULL, test_value int NOT NULL)"
