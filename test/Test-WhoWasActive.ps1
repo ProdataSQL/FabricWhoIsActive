@@ -191,7 +191,8 @@ try {
             "@sort_order = 'session_id; DROP TABLE x'","@sort_order = 'session_id, SESSION_ID DESC'",
             "@destination_table = 'a.b.c.d'","@whoisactive_log = 'a.b.c.d'",'@top = 0','@min_duration_ms = -1',
             '@filter = NULL',"@group_by_query = 1, @destination_table = 'x'",'@help = NULL',
-            "@group_by_query = 1, @sort_order = 'session_id'")) {
+            "@group_by_query = 1, @sort_order = 'session_id'",'@minutes = 43201',"@status = 'logged'",
+            "@status = 'logged', @whoisactive_log = 'x', @group_by_query = 1")) {
         $rejected = $false
         try { Invoke-Statement $monitor "EXEC dbo.sp_whowasactive $arguments" }
         catch { $rejected = $_.Exception.Message -match '50000|must|cannot|Use @' }
@@ -234,6 +235,12 @@ try {
     # Still running, so not in history: the log supplies it with status Logged.
     $gap = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @minutes = 30, @whoisactive_log = 'dbo.$logName', @status = 'logged', @filter_type = 'command', @filter = 'ALTER TABLE dbo.$fixtureName%'"
     Assert-Condition ($gap.Rows.Count -eq 1 -and $gap.Rows[0].status -eq 'Logged' -and $gap.Rows[0].end_time -is [DBNull] -and $gap.Rows[0].blocking_session_ids -eq [string]$blockerId -and $gap.Rows[0].session_id -eq $waiterId) 'A running statement in the sp_whoisactive log must be returned with status Logged.'
+    # Synthetic snapshots: one from another database on the endpoint, which this warehouse's
+    # history never ingests, and one whose request started just after the snapshot was timed.
+    $otherDbId = [guid]::NewGuid(); $lateId = [guid]::NewGuid()
+    Invoke-Statement $monitor "INSERT INTO dbo.$logName (session_id, sql_text, database_name, start_time, collection_time, dist_statement_id) VALUES ($monitorId, 'SELECT ''$label other db''', 'NotThisWarehouse', SYSDATETIME(), SYSDATETIME(), '$otherDbId'), ($monitorId, 'SELECT ''$label late''', DB_NAME(), DATEADD(millisecond, 50, SYSDATETIME()), SYSDATETIME(), '$lateId')"
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @minutes = 30, @whoisactive_log = 'dbo.$logName', @status = 'logged', @filter_type = 'command', @filter = 'SELECT ''$label %'"
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].dist_statement_id -eq $lateId -and $rows.Rows[0].'dd hh:mm:ss.mss' -ceq '00 00:00:00.000') 'Logged rows must leave out other databases and never have a negative duration.'
     Invoke-Statement $blocker 'ROLLBACK'
     $null = Wait-Job -Job $job -Timeout 60
     Assert-Condition ($job.State -eq 'Completed') 'The blocked ALTER TABLE must finish after the rollback.'

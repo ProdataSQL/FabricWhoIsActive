@@ -16,9 +16,9 @@ http://whoisactive.com
 
 Why the dynamic SQL: Fabric compiles every statement in a procedure on each call, even
 statements that don't run, but not text inside a string. So optional work runs through
-sp_executesql only when asked for. A nested scope also lets TRY/CATCH catch errors (missing
-permission, unavailable QueryInsights) that plain SQL would let escape, and drops its temp
-tables when it ends.
+sp_executesql only when asked for. A nested scope also lets TRY/CATCH catch compile errors,
+such as QueryInsights being unavailable, that plain SQL in the procedure would let escape, and
+drops its temp tables when it ends.
 
 *********************************************************************************************/
 CREATE OR ALTER PROCEDURE [dbo].[sp_whoisactive]
@@ -86,7 +86,7 @@ BEGIN
 ["@get_additional_info","bit","0","1 = fill additional_info (session settings, JSON)."],
 ["@get_eta","bit","1","1 = approximate percent_complete and eta_time from QueryInsights history; 0 = skip."],
 ["@filter","sysname","''''","Show only matching rows: a session ID (0 = all), or a name with % and _ wildcards, case-insensitive."],
-["@filter_type","varchar(10)","''session''","session, program, database, login, or host."],
+["@filter_type","varchar(10)","''session''","session, program, database, login, or host (Fabric currently leaves host names empty)."],
 ["@not_filter","sysname","''''","Hide matching rows; same rules as @filter."],
 ["@not_filter_type","varchar(10)","''session''","session, program, database, login, or host."],
 ["@show_own_spid","bit","0","1 = include this session."],
@@ -115,7 +115,7 @@ BEGIN
 ["open_tran_count","Open transactions."],
 ["percent_complete","Approximate, from QueryInsights history."],
 ["eta_time","Approximate finish; before collection_time = slower than its last run."],
-["host_name","Client host."],
+["host_name","Client host; Fabric currently leaves it empty."],
 ["database_name","Database."],
 ["program_name","Client application."],
 ["start_time","Request start, or idle start."],
@@ -328,7 +328,7 @@ BEGIN
 	BEGIN
 		BEGIN TRY
 			--Connection metadata requires higher permissions than basic session monitoring;
-			--dynamic so a permission error is caught.
+			--without them, connection details are left out.
 			EXEC sys.sp_executesql
 				N'SELECT @allowed = 1 FROM sys.dm_exec_connections WHERE session_id = @@SPID',
 				N'@allowed bit OUTPUT', @allowed = @can_read_connections OUTPUT
@@ -375,7 +375,8 @@ BEGIN
 					''resource_id'':CONVERT(nvarchar(30),g.resource_id),
 					''resource_description'':g.resource_description,
 					''request_mode'':g.request_mode,''request_status'':g.request_status,
-					''request_count'':g.request_count)) AS locks
+					''request_count'':g.request_count)
+					ORDER BY g.resource_type,g.resource_id,g.resource_description,g.request_mode,g.request_status) AS locks
 			FROM lock_groups g
 			GROUP BY g.session_id,g.database_id,g.is_database_lock,g.object_id
 		),
@@ -383,7 +384,8 @@ BEGIN
 			SELECT r.session_id,r.database_id,
 				COALESCE(MAX(CASE WHEN r.is_database_lock = 1 THEN r.locks END),N''[]'') AS locks,
 				COALESCE(JSON_ARRAYAGG(JSON_QUERY(CASE WHEN r.is_database_lock = 0
-					THEN JSON_OBJECT(''object_id'':r.object_id,''locks'':JSON_QUERY(r.locks)) END)),N''[]'') AS objects
+					THEN JSON_OBJECT(''object_id'':r.object_id,''locks'':JSON_QUERY(r.locks)) END)
+					ORDER BY r.object_id),N''[]'') AS objects
 			FROM resource_locks r
 			GROUP BY r.session_id,r.database_id
 		),
@@ -391,7 +393,8 @@ BEGIN
 			SELECT d.session_id,
 				JSON_OBJECT(''databases'':JSON_ARRAYAGG(JSON_OBJECT(''database_id'':d.database_id,
 					''database_name'':DB_NAME(d.database_id),
-					''locks'':JSON_QUERY(d.locks),''objects'':JSON_QUERY(d.objects)))) AS locks
+					''locks'':JSON_QUERY(d.locks),''objects'':JSON_QUERY(d.objects))
+					ORDER BY d.database_id)) AS locks
 			FROM database_locks d
 			GROUP BY d.session_id
 		)'

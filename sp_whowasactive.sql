@@ -55,8 +55,8 @@ BEGIN
 				THEN N'Text parameters cannot be NULL; use an empty string.'
 			WHEN @at_time IS NOT NULL AND (@start_time IS NOT NULL OR @end_time IS NOT NULL)
 				THEN N'Use @at_time, or @start_time and @end_time, not both.'
-			WHEN @at_time IS NULL AND @start_time IS NULL AND (@minutes IS NULL OR @minutes <= 0)
-				THEN N'@minutes must be greater than 0.'
+			WHEN @at_time IS NULL AND @start_time IS NULL AND (@minutes IS NULL OR @minutes <= 0 OR @minutes > 43200)
+				THEN N'@minutes must be between 1 and 43200 (30 days, the QueryInsights retention).'
 			WHEN @start_time > COALESCE(@end_time,GETDATE())
 				THEN N'@start_time must be before @end_time.'
 			WHEN @min_duration_ms IS NULL OR @min_duration_ms < 0
@@ -65,6 +65,8 @@ BEGIN
 				THEN N'@top must be 1 or more.'
 			WHEN LOWER(@status) NOT IN ('','succeeded','failed','canceled','logged')
 				THEN N'@status must be empty, Succeeded, Failed, Canceled, or Logged.'
+			WHEN LOWER(@status) = 'logged' AND (@whoisactive_log = '' OR @group_by_query = 1)
+				THEN N'@status = Logged needs @whoisactive_log and cannot be used with @group_by_query.'
 			WHEN @filter_type IS NULL OR LOWER(@filter_type) NOT IN ('session','program','database','login','label','query_hash','statement_id','command')
 				OR @not_filter_type IS NULL OR LOWER(@not_filter_type) NOT IN ('session','program','database','login','label','query_hash','statement_id','command')
 				THEN N'@filter_type and @not_filter_type must be session, program, database, login, label, query_hash, statement_id, or command.'
@@ -87,10 +89,10 @@ BEGIN
 	BEGIN
 		SELECT JSON_VALUE(p.[value],'$[0]') AS parameter, JSON_VALUE(p.[value],'$[1]') AS data_type,
 			JSON_VALUE(p.[value],'$[2]') AS default_value, JSON_VALUE(p.[value],'$[3]') AS description
-		FROM OPENJSON(N'[["@minutes","int","60","Look back this many minutes from @end_time."],
-["@start_time","datetime2","NULL","Window start; overrides @minutes."],
-["@end_time","datetime2","NULL (now)","Window end."],
-["@at_time","datetime2","NULL","Only statements running at this moment."],
+		FROM OPENJSON(N'[["@minutes","int","60","Look back this many minutes from @end_time (1 to 43200)."],
+["@start_time","datetime2","NULL","Window start, in UTC like all times here; overrides @minutes."],
+["@end_time","datetime2","NULL (now)","Window end (UTC)."],
+["@at_time","datetime2","NULL","Only statements running at this moment (UTC)."],
 ["@filter","nvarchar(4000)","''''","Show only matching rows: a session ID (0 = all), a statement ID, or text with % and _ wildcards, case-insensitive."],
 ["@filter_type","varchar(20)","''session''","session, program, database, login, label, query_hash, statement_id, or command."],
 ["@not_filter","nvarchar(4000)","''''","Hide matching rows; same rules as @filter."],
@@ -253,7 +255,10 @@ BEGIN
 	   old data; statements that started more than a day before the window are not included.
 	   QueryInsights stores command text with each quote doubled, so it is undoubled here.
 	   With @whoisactive_log, statements the log saw that history has not ingested yet are added
-	   with status Logged; their quotes are doubled first so the same undoubling applies. */
+	   with status Logged; their quotes are doubled first so the same undoubling applies. Only this
+	   warehouse's are added: the DMVs show every database on the endpoint, and another database's
+	   statements never reach this QueryInsights. A snapshot is timed just before the DMVs are read,
+	   so a statement can start after it; last_seen is kept at or after the start. */
 	SET @sql = CONVERT(nvarchar(max),N'') + N'
 	FROM ' + CASE WHEN @log IS NOT NULL AND @group_by_query = 0 THEN N'(
 		SELECT distributed_statement_id, submit_time, start_time, end_time, end_time AS last_seen, is_distributed,
@@ -271,10 +276,11 @@ BEGIN
 			REPLACE(g.sql_text,CHAR(39),REPLICATE(CHAR(39),2)), g.database_name, g.sql_command
 		FROM (SELECT dist_statement_id, start_time, login_name, session_id, program_name, query_hash, label,
 				sql_text, database_name, sql_command,
-				MAX(collection_time) OVER (PARTITION BY dist_statement_id) AS last_seen,
+				CASE WHEN MAX(collection_time) OVER (PARTITION BY dist_statement_id) < start_time THEN start_time
+					ELSE MAX(collection_time) OVER (PARTITION BY dist_statement_id) END AS last_seen,
 				ROW_NUMBER() OVER (PARTITION BY dist_statement_id ORDER BY collection_time DESC) AS rn
 			FROM ' + @log + N'
-			WHERE dist_statement_id IS NOT NULL AND start_time IS NOT NULL
+			WHERE dist_statement_id IS NOT NULL AND start_time IS NOT NULL AND database_name = DB_NAME()
 				AND collection_time >= DATEADD(day,-1,@start_time) AND collection_time <= DATEADD(day,1,@end_time)) g
 		WHERE g.rn = 1 AND NOT EXISTS (SELECT 1 FROM queryinsights.exec_requests_history x
 			WHERE x.distributed_statement_id = g.dist_statement_id AND x.start_time >= DATEADD(day,-2,@start_time))

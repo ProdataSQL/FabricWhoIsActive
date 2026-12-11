@@ -137,7 +137,8 @@ EXEC dbo.sp_whoisactive @get_outer_command = 1, @get_full_inner_text = 1;
 `@not_filter_type` say what each matches: `session` (the default), `program`,
 `database`, `login`, or `host`. Session filters take a session ID (`0` or empty means
 all). The other types use `LIKE`, so `%` and `_` are wildcards, and match
-case-insensitively. Both filters can be used together.
+case-insensitively. Both filters can be used together. Fabric currently leaves
+`host_name` empty, so a `host` filter can't pick out a machine.
 
 `@sort_order` is a comma-separated list of output columns, each optionally in
 `[brackets]` and followed by `ASC` (the default) or `DESC`, for example
@@ -441,6 +442,8 @@ them: a load that started two hours ago and finished 30 minutes ago is included.
 Rows are newest first, up to 1,000 (`@top`). `@minutes`, `@start_time` /
 `@end_time`, or `@at_time` (one moment) change the window. Statements that started
 more than a day before the window are not included, which keeps the scan short.
+All times, in the parameters and the output, are UTC, as in QueryInsights: 02:15
+Irish summer time is 01:15 UTC.
 
 **Hidden by default:**
 - Procedural statements that took under a second: assignments, `IF`, `TRY`/`CATCH`,
@@ -453,9 +456,9 @@ more than a day before the window are not included, which keeps the scan short.
 
 | Parameter | Default | Purpose |
 |---|---|---|
-| `@minutes` | `60` | Window length, counted back from `@end_time` |
-| `@start_time`, `@end_time` | `NULL`, now | Explicit window; `@start_time` overrides `@minutes` |
-| `@at_time` | `NULL` | Only statements running at that moment |
+| `@minutes` | `60` | Window length, counted back from `@end_time`; 1 to 43200 (30 days) |
+| `@start_time`, `@end_time` | `NULL`, now | Explicit window (UTC); `@start_time` overrides `@minutes` |
+| `@at_time` | `NULL` | Only statements running at that moment (UTC) |
 | `@filter`, `@filter_type` | `''`, `'session'` | `session`, `program`, `database`, `login`, `label`, `query_hash`, `statement_id` or `command`; text types take `%` and `_` wildcards and ignore case |
 | `@not_filter`, `@not_filter_type` | `''`, `'session'` | The same, to exclude |
 | `@min_duration_ms` | `0` | Hide shorter statements |
@@ -496,7 +499,9 @@ every minute from a pipeline or notebook, pass the log table as `@whoisactive_lo
   request's start to the last snapshot, `end_time` is `NULL`, and the history-only
   columns (`CPU`, data scanned, `row_count`, `statement_type`) are `NULL`. Once
   QueryInsights ingests a statement, its `Logged` row is replaced by the history row,
-  so each statement appears once. `@status = 'Logged'` shows only these rows.
+  so each statement appears once. `@status = 'Logged'` shows only these rows. Only
+  statements in the current warehouse are added: the log also sees other databases
+  on the same endpoint, and their statements never reach this warehouse's history.
 
 The log only catches statements that were running when a snapshot was taken, so
 statements shorter than the logging interval can still be missing until QueryInsights
