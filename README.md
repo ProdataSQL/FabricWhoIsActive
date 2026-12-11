@@ -35,6 +35,26 @@ and `dist_statement_id` are included.
 
 See [V2 changes](V2-changes.md) for the column changes, fixes, and how the ETA is kept safe.
 
+## What's new in 2.1
+
+2.1 adds parameters familiar from Adam's sp_WhoIsActive, adapted for Fabric:
+
+- `@filter` / `@not_filter` by session, program, database, login, or host, with wildcards ([details](#filters-and-sort-order-21))
+- `@sort_order` ([details](#filters-and-sort-order-21))
+- `@destination_table`, `@return_schema` and `@schema`, to log snapshots to a table ([details](#logging-snapshots-to-a-table-21))
+- `@get_outer_command`, which fills a new `sql_command` column, and `@get_full_inner_text` ([details](#outer-command-and-full-text-21))
+- `@show_own_spid`, `@show_system_spids`, and `@help`
+
+Calls written for 2.0 work unchanged: the new parameters come after the existing ones,
+and `sql_command` is added as the last (31st) column.
+
+Not available, because Fabric doesn't expose what they need: `@get_plans` (live plan
+DMVs are unsupported), `@get_task_info` and `@get_memory_info` (`sys.dm_os_*` task and
+memory DMVs are unsupported), and `@delta_interval` (CPU and I/O counters are `NULL`, so
+there's nothing to compare). `@get_avg_time` isn't included; the approximate ETA uses
+the same QueryInsights history. `@output_column_list` and `@format_output` aren't
+implemented.
+
 ## Installation
 
 Open `sp_whoisactive.sql` in a SQL editor connected to the intended Fabric Warehouse
@@ -145,7 +165,33 @@ EXEC dbo.sp_whoisactive @destination_table = 'dbo.whoisactive_log',
 The table name can have one, two, or three parts. Rows are inserted by column name,
 so keep the 31 column names that `@return_schema` creates. Each call's rows share one
 `collection_time`. `@return_schema = 1` collects nothing; without a table name the
-statement says `<table_name>`.
+statement says `<table_name>`. Logging needs `INSERT` permission on the table, as well as
+the usual DMV access. A call with nothing to log (no matching rows) inserts nothing.
+
+The log grows with every call, so remove old rows on a schedule, for example
+`DELETE FROM dbo.whoisactive_log WHERE collection_time < DATEADD(day, -30, GETDATE());`.
+To review it, query it like any table:
+
+```sql
+-- Requests that ran for more than 10 minutes, or were blocked, in the last day.
+SELECT collection_time, session_id, [dd hh:mm:ss.mss], blocking_session_id,
+    login_name, program_name, sql_command, sql_text
+FROM dbo.whoisactive_log
+WHERE collection_time > DATEADD(day, -1, GETDATE())
+    AND (blocking_session_id IS NOT NULL OR [dd hh:mm:ss.mss] >= '00 00:10:00.000')
+    AND request_id IS NOT NULL
+ORDER BY collection_time, session_id;
+```
+
+### Performance
+
+A default call took about 100 ms on an idle test warehouse, of which the generated
+monitoring query is about 70 ms. While a large query was running it took about 700 ms,
+almost all of it the QueryInsights ETA lookup; `@get_eta = 0` brings that back to about
+100 ms. Filters, sort order, and the outer command add little; logging to a table took
+about 225 ms. 2.1 is about 10 ms slower per call than 2.0.1: Fabric's cost per call grows
+with the procedure's size, even for code that doesn't run, so 2.1 keeps its rarely used
+options out of the main path.
 
 For active requests, `dd hh:mm:ss.mss` and `start_time` describe the whole request.
 `sql_text` shows the current statement when usable offsets are available; otherwise
