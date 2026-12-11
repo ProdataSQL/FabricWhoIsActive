@@ -1,4 +1,4 @@
-/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.1.1 (2026-12-11) ******/
+/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.2.0 (2026-12-11) ******/
 SET ANSI_NULLS ON
 GO
 
@@ -7,7 +7,7 @@ GO
 /*********************************************************************************************
 Fabric sp_whowasactive by Bob Duffy. bob@prodata.ie
 
-Version: 2.1.1 (2026-12-11)
+Version: 2.2.0 (2026-12-11)
 Releases and upgrade notes: https://github.com/ProdataSQL/FabricWhoIsActive/releases
 
 Companion to sp_whoisactive: shows statements that have finished, from this warehouse's
@@ -101,7 +101,7 @@ BEGIN
 ["@status","varchar(20)","''''","Succeeded, Failed, Canceled, or Logged (only in @whoisactive_log). Empty = all."],
 ["@show_system_spids","bit","0","1 = include QueryInsights and client housekeeping (sp_set_session_context)."],
 ["@show_procedural","bit","0","1 = include assignments, IF, TRY/CATCH, SET and PRINT statements that took under 1 second."],
-["@group_by_query","bit","0","1 = one row per query_hash with run counts and totals."],
+["@group_by_query","bit","0","1 = one row per query_hash with run counts and totals; statements without a query_hash are left out."],
 ["@get_resource_info","bit","1","1 = fill CPU, data scanned, row_count and result_cache_hit."],
 ["@get_outer_command","bit","0","1 = fill sql_command with the procedure call (with parameters) that ran the statement."],
 ["@get_session_info","bit","0","1 = fill session_start_time and additional_info (session settings, JSON); NULL while the session is still connected."],
@@ -126,7 +126,7 @@ BEGIN
 ["is_distributed","1 = ran in the distributed engine."],["label","Query label."],["query_hash","Query hash."],
 ["dist_statement_id","Distributed statement ID; matches sp_whoisactive."],["root_batch_id","Groups statements from one batch or procedure call."],
 ["sql_command","Procedure call that ran the statement (@get_outer_command)."],["session_start_time","Session start (@get_session_info); NULL while the session is still connected."],
-["additional_info","Session settings JSON (@get_session_info)."],["blocking_session_ids","Blockers seen live (@whoisactive_log)."],
+["additional_info","Session settings JSON (@get_session_info)."],["blocking_session_ids","Blockers seen live (@whoisactive_log); below 0 are special codes, e.g. -4 latch owner unknown."],
 ["wait_info","Last wait seen live (@whoisactive_log)."],["blocked_session_count","Most sessions it blocked (@whoisactive_log)."],
 ["logged_snapshots","sp_whoisactive snapshots of the statement (@whoisactive_log)."],
 ["history_complete_until","Latest end_time in history; later statements may not be ingested yet. NULL for windows that ended over an hour ago."]]') c
@@ -303,16 +303,22 @@ BEGIN
 			FROM ' + @log + N' WHERE dist_statement_id IS NOT NULL
 				AND collection_time >= DATEADD(day,-1,@start_time) AND collection_time <= DATEADD(day,1,@end_time)) l
 		GROUP BY l.dist_statement_id) la ON la.dist_statement_id = h.distributed_statement_id
+	/* Not blocked is 0 in logs from sp_whoisactive 2.1 and NULL from 2.2; <> 0 drops both and
+	   keeps the negative codes (-2 orphaned DTC, -3 deferred recovery, -4 latch owner unknown). */
 	LEFT JOIN (
 		SELECT b.dist_statement_id, STRING_AGG(CONVERT(varchar(12),b.blocking_session_id),'','')
 			WITHIN GROUP (ORDER BY b.blocking_session_id) AS blocking_session_ids
 		FROM (SELECT DISTINCT dist_statement_id, blocking_session_id FROM ' + @log + N'
-			WHERE dist_statement_id IS NOT NULL AND blocking_session_id > 0
+			WHERE dist_statement_id IS NOT NULL AND blocking_session_id <> 0
 				AND collection_time >= DATEADD(day,-1,@start_time) AND collection_time <= DATEADD(day,1,@end_time)) b
 		GROUP BY b.dist_statement_id) lb ON lb.dist_statement_id = h.distributed_statement_id' ELSE N'' END + N'
 	WHERE h.start_time <= @end_time AND ' + CASE WHEN @log IS NOT NULL AND @group_by_query = 0 THEN N'h.last_seen' ELSE N'h.end_time' END + N' >= @start_time
 		AND h.start_time >= DATEADD(day,-1,@start_time)
 		AND h.total_elapsed_time_ms >= @min_duration_ms'
+		/* Grouping leaves out statements without a query_hash, which would otherwise all be
+		   added up in one row of unrelated statements. */
+		+ CASE WHEN @group_by_query = 1 THEN N'
+		AND h.query_hash IS NOT NULL' ELSE N'' END
 		+ CASE WHEN @status = '' THEN N'' ELSE N'
 		AND h.status = @status' END
 		+ CASE WHEN @show_procedural = 1 THEN N'' ELSE N'
@@ -321,7 +327,8 @@ BEGIN
 			''SELECT WITHOUT QUERY'',''PRINT'',''GOTO'',''RETURN NONE'') OR h.total_elapsed_time_ms >= 1000)' END
 		+ CASE WHEN @show_system_spids = 1 THEN N'' ELSE N'
 		AND COALESCE(h.program_name,'''') <> ''QueryInsights''
-		AND COALESCE(h.command,'''') NOT LIKE ''EXEC sp[_]set[_]session[_]context%''' END
+		AND LTRIM(COALESCE(h.command,''''),CHAR(9) + CHAR(10) + CHAR(13) + '' '') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8
+			NOT LIKE ''EXEC sp[_]set[_]session[_]context%'' COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END
 		/* @filter / @not_filter: values are passed as parameters, never concatenated. */
 		+ CASE WHEN @filter = N'' OR (LOWER(@filter_type) = 'session' AND TRY_CONVERT(int,@filter) = 0) THEN N''
 			ELSE N'

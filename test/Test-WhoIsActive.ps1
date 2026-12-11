@@ -288,7 +288,11 @@ try {
     $help = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @help = 1'
     Assert-Condition ($help.Rows.Count -eq 19 -and $help.Rows[0].parameter -eq '@show_sleeping_spids') 'Help must list every parameter.'
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @show_own_spid = 1'
-    Assert-Condition ($rows.Select("session_id = $monitorId").Count -eq 1) '@show_own_spid must include the monitor.'
+    $own = @($rows.Select("session_id = $monitorId"))
+    Assert-Condition ($own.Count -eq 1) '@show_own_spid must include the monitor.'
+    # 2.2: an unblocked request has blocking_session_id NULL, not 0, as in Adam's procedure.
+    Assert-Condition ($own[0].request_id -isnot [DBNull] -and $own[0].blocking_session_id -is [DBNull]) 'An unblocked active request must have blocking_session_id NULL, not 0.'
+    Assert-Condition ($rows.Select('blocking_session_id = 0').Count -eq 0) 'blocking_session_id must never be 0.'
     $system = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @show_system_spids = 1'
     $user = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2'
     Assert-Condition ($system.Rows.Count -ge $user.Rows.Count) '@show_system_spids must only add sessions.'
@@ -328,9 +332,10 @@ try {
     try {
         Invoke-Statement $monitor $createTable
         Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = 'dbo.$logName', @get_outer_command = 1, @get_locks = 1, @get_additional_info = 1"
-        Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = '$Database.dbo.$logName'"
-        $logged = Invoke-Query $monitor "SELECT COUNT(DISTINCT collection_time) AS snapshots,SUM(CASE WHEN session_id = $blockerId THEN 1 ELSE 0 END) AS blocker_rows,SUM(CASE WHEN session_id = $blockerId AND sql_command IS NOT NULL AND locks LIKE '{%' AND additional_info LIKE '{%' THEN 1 ELSE 0 END) AS detailed_rows FROM dbo.$logName"
+        Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @show_own_spid = 1, @destination_table = '$Database.dbo.$logName'"
+        $logged = Invoke-Query $monitor "SELECT COUNT(DISTINCT collection_time) AS snapshots,SUM(CASE WHEN session_id = $monitorId AND request_id IS NOT NULL AND blocking_session_id IS NULL THEN 1 ELSE 0 END) AS unblocked_active_rows,SUM(CASE WHEN session_id = $blockerId THEN 1 ELSE 0 END) AS blocker_rows,SUM(CASE WHEN session_id = $blockerId AND sql_command IS NOT NULL AND locks LIKE '{%' AND additional_info LIKE '{%' THEN 1 ELSE 0 END) AS detailed_rows,SUM(CASE WHEN blocking_session_id = 0 THEN 1 ELSE 0 END) AS zero_blocking_rows FROM dbo.$logName"
         Assert-Condition ($logged.Rows[0].snapshots -eq 2 -and $logged.Rows[0].blocker_rows -eq 2 -and $logged.Rows[0].detailed_rows -eq 1) 'Each @destination_table call must log one snapshot with its optional columns.'
+        Assert-Condition ($logged.Rows[0].zero_blocking_rows -eq 0 -and $logged.Rows[0].unblocked_active_rows -eq 1) 'Logged rows must have blocking_session_id NULL, not 0, when not blocked.'
 
         # 128 two-byte UTF-8 characters: 256 bytes, which the log columns must hold (issue #14).
 
@@ -706,6 +711,7 @@ INNER JOIN (VALUES
         throw 'Fixture schema modification must expose the expected blocking session.'
     }
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'Sleeping blocker must remain visible alongside the blocked request.'
+    Assert-Condition ($rows.Select('blocking_session_id = 0').Count -eq 0) 'Under real blocking, unblocked rows must still have blocking_session_id NULL, not 0.'
     $leader = $rows.Select("session_id = $blockerId")[0]
     foreach ($arguments in @('@show_sleeping_spids = 0','@show_sleeping_spids = 0, @get_transaction_info = 1, @get_locks = 1, @find_block_leaders = 1, @get_additional_info = 1')) {
         $activeRows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive $arguments"

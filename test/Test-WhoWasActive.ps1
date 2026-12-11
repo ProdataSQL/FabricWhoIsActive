@@ -211,6 +211,9 @@ try {
         $null = Invoke-Query $monitor "SELECT COUNT(*) AS n FROM dbo.$fixtureName WHERE test_value = 0 OPTION (LABEL = '${label}_ok')"
     }
     try { $null = Invoke-Query $monitor "SELECT 1 / (test_value - test_value) AS x FROM dbo.$fixtureName OPTION (LABEL = '${label}_fail')" } catch { }
+    # Client housekeeping with a lower-case EXEC after leading whitespace: hidden by default (2.2).
+    # The procedure name itself must be lower case: Fabric's catalog is case-sensitive.
+    Invoke-Statement $monitor "`r`n`t  exec sp_set_session_context @key = N'whowas_ssc_$id', @value = 1;"
     # Session history only records sessions that have disconnected, so the procedure
     # call runs on its own connection, which is closed straight away.
     Invoke-Statement $caller "EXEC dbo.$procName @marker = 'it''s $id'"
@@ -255,10 +258,11 @@ try {
         $altered = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'command', @filter = 'ALTER TABLE dbo.$fixtureName%'"
         $procRows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}_proc', @get_session_info = 1"
         $sessionIngested = $procRows.Rows.Count -eq 1 -and $procRows.Rows[0].session_start_time -isnot [DBNull]
-        if (($labelled.Rows.Count -ge 4 -and $altered.Rows.Count -ge 1 -and $sessionIngested) -or $timer.Elapsed.TotalMinutes -ge $HistoryTimeoutMinutes) { break }
+        $housekeeping = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @show_system_spids = 1, @filter_type = 'command', @filter = '%whowas[_]ssc[_]$id%'"
+        if (($labelled.Rows.Count -ge 4 -and $altered.Rows.Count -ge 1 -and $sessionIngested -and $housekeeping.Rows.Count -ge 1) -or $timer.Elapsed.TotalMinutes -ge $HistoryTimeoutMinutes) { break }
         Start-Sleep -Seconds 30
     }
-    Assert-Condition ($labelled.Rows.Count -eq 4 -and $altered.Rows.Count -eq 1 -and $sessionIngested) "QueryInsights did not show the workload within $HistoryTimeoutMinutes minutes ($($labelled.Rows.Count) of 4 labelled statements, $($altered.Rows.Count) of 1 ALTER TABLE, session ingested: $sessionIngested)."
+    Assert-Condition ($labelled.Rows.Count -eq 4 -and $altered.Rows.Count -eq 1 -and $sessionIngested -and $housekeeping.Rows.Count -eq 1) "QueryInsights did not show the workload within $HistoryTimeoutMinutes minutes ($($labelled.Rows.Count) of 4 labelled statements, $($altered.Rows.Count) of 1 ALTER TABLE, $($housekeeping.Rows.Count) of 1 sp_set_session_context, session ingested: $sessionIngested)."
     Write-Host "PASS: workload reached history after $([int]$timer.Elapsed.TotalSeconds) seconds."
 
     $ok = @($labelled.Select("label = '${label}_ok'"))
@@ -279,6 +283,10 @@ try {
     Assert-Condition ($rows.Rows.Count -ge 5) 'Program filters must be case-insensitive.'
     Write-Host 'PASS: statement, query hash, session, and program filters.'
 
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'command', @filter = '%whowas[_]ssc[_]$id%'"
+    Assert-Condition ($rows.Rows.Count -eq 0) 'sp_set_session_context must be hidden by default, whatever its case and leading whitespace.'
+    Write-Host 'PASS: housekeeping filter ignores case and leading whitespace.'
+
     $alter = $altered.Rows[0]
     $middle = $alter.start_time.AddTicks([long](($alter.end_time - $alter.start_time).Ticks / 2))
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @at_time = '$($middle.ToString('yyyy-MM-dd HH:mm:ss.ffffff'))'"
@@ -291,14 +299,20 @@ try {
     Assert-Condition (@($rows.Rows | Where-Object { $_.dist_statement_id -eq $alter.dist_statement_id }).Count -eq 1 -and @($rows.Rows | Where-Object { (& $toMs $_.'dd hh:mm:ss.mss') -lt $alterMs }).Count -eq 0) '@min_duration_ms must keep the blocked ALTER TABLE and drop shorter statements.'
     Write-Host 'PASS: @at_time window and minimum duration.'
 
-    # Snapshots with blocking_session_id = 0 mean "not blocked" (issue #14): one for the ALTER
-    # TABLE after its release, and one for a statement that was never blocked.
-    Invoke-Statement $monitor "INSERT INTO dbo.$logName (session_id, blocking_session_id, collection_time, dist_statement_id) VALUES ($waiterId, 0, SYSDATETIME(), '$($altered.Rows[0].dist_statement_id)'), ($monitorId, 0, SYSDATETIME(), '$($ok[0].dist_statement_id)')"
+    # "Not blocked" is 0 in logs written by sp_whoisactive 2.1 (issue #14) and NULL from 2.2:
+    # one of each for the ALTER TABLE after its release, and for a statement never blocked.
+    # A negative special code (-4, latch owner unknown) is a real blocker and is kept.
+    Invoke-Statement $monitor "INSERT INTO dbo.$logName (session_id, blocking_session_id, collection_time, dist_statement_id) VALUES ($waiterId, 0, SYSDATETIME(), '$($altered.Rows[0].dist_statement_id)'), ($waiterId, NULL, SYSDATETIME(), '$($altered.Rows[0].dist_statement_id)'), ($monitorId, 0, SYSDATETIME(), '$($ok[0].dist_statement_id)'), ($monitorId, NULL, SYSDATETIME(), '$($ok[0].dist_statement_id)'), ($monitorId, -4, SYSDATETIME(), '$($ok[1].dist_statement_id)'), ($monitorId, NULL, SYSDATETIME(), '$($ok[1].dist_statement_id)')"
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'command', @filter = 'ALTER TABLE dbo.$fixtureName%', @whoisactive_log = 'dbo.$logName'"
-    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].status -eq 'Succeeded' -and $rows.Rows[0].blocking_session_ids -ceq [string]$blockerId -and $rows.Rows[0].logged_snapshots -ge 2 -and $rows.Rows[0].wait_info -like 'LCK_M_SCH_M*') 'Once ingested, the statement must appear once, from history, with only its real blocker (no 0), the wait, and the snapshot count from the log.'
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].status -eq 'Succeeded' -and $rows.Rows[0].blocking_session_ids -ceq [string]$blockerId -and $rows.Rows[0].logged_snapshots -ge 3 -and $rows.Rows[0].wait_info -like 'LCK_M_SCH_M*') 'Once ingested, the statement must appear once, from history, with only its real blocker (no 0 or NULL), the wait, and the snapshot count from the log.'
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'statement_id', @filter = '$($ok[0].dist_statement_id)', @whoisactive_log = 'dbo.$logName'"
-    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].logged_snapshots -eq 1 -and $rows.Rows[0].blocking_session_ids -is [DBNull]) 'A statement logged only while unblocked must have no blocking_session_ids.'
-    Write-Host 'PASS: join to the sp_whoisactive log, including blocked-to-unblocked and never-blocked statements.'
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].logged_snapshots -eq 2 -and $rows.Rows[0].blocking_session_ids -is [DBNull]) 'A statement logged only while unblocked (0 or NULL) must have no blocking_session_ids.'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'statement_id', @filter = '$($ok[1].dist_statement_id)', @whoisactive_log = 'dbo.$logName'"
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].blocking_session_ids -ceq '-4') 'A negative blocking code must be shown in blocking_session_ids.'
+    # The README's log query filters on blocking_session_id <> 0.
+    $readme = Invoke-Query $monitor "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN blocking_session_id IN ($blockerId, -4) THEN 1 ELSE 0 END), 0) AS blocked FROM dbo.$logName WHERE session_id IN ($waiterId, $monitorId) AND blocking_session_id <> 0"
+    Assert-Condition ($readme.Rows[0].n -eq $readme.Rows[0].blocked -and $readme.Rows[0].blocked -ge 2) 'The README log query must find the blocked rows and skip both 0 and NULL.'
+    Write-Host 'PASS: join to the sp_whoisactive log, with 0 and NULL as not blocked and negative codes kept.'
 
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}_proc', @get_outer_command = 1, @get_session_info = 1"
     Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].sql_command -ceq "EXEC dbo.$procName @marker = 'it''s $id'") 'Outer command must show the procedure call exactly as sent.'
@@ -318,6 +332,10 @@ try {
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}%', @group_by_query = 1"
     $group = @($rows.Rows | Where-Object { $_.query_hash -eq $ok[0].query_hash })
     Assert-Condition ($group.Count -eq 1 -and $group[0].runs -ge 2 -and $group[0].last_dist_statement_id -eq [string]$ok[0].dist_statement_id) 'Grouping must count both runs and keep the latest statement.'
+    # QueryInsights rarely leaves query_hash NULL; grouping leaves such statements out rather
+    # than adding unrelated statements up in one row.
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @group_by_query = 1, @show_system_spids = 1, @show_procedural = 1, @top = 100000"
+    Assert-Condition ($rows.Rows.Count -ge 1 -and @($rows.Rows | Where-Object { $_.query_hash -is [DBNull] }).Count -eq 0) 'Grouping must not return a row for statements without a query_hash.'
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}%', @sort_order = 'label, [dd hh:mm:ss.mss] DESC'"
     $labels = @($rows.Rows | ForEach-Object { $_.label })
     Assert-Condition (($labels -join '|') -ceq ((@($labels) | Sort-Object -CaseSensitive) -join '|')) 'Sort order must sort by label.'

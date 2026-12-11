@@ -1,4 +1,4 @@
-/****** Object:  StoredProcedure [dbo].[sp_whoisactive]    Version: 2.1.1 (2026-12-11) ******/
+/****** Object:  StoredProcedure [dbo].[sp_whoisactive]    Version: 2.2.0 (2026-12-11) ******/
 SET ANSI_NULLS ON
 GO
 
@@ -7,7 +7,7 @@ GO
 /*********************************************************************************************
 Fabric sp_whoisactive by Bob Duffy. bob@prodata.ie
 
-Version: 2.1.1 (2026-12-11)
+Version: 2.2.0 (2026-12-11)
 Releases and upgrade notes: https://github.com/ProdataSQL/FabricWhoIsActive/releases
 
 This is based on the SqlDbEngine sp_WhoIsActive 
@@ -107,7 +107,7 @@ BEGIN
 ["login_name","Login."],
 ["wait_info","Wait type:ms. EDC_EXEC = running in the distributed engine."],
 ["CPU","Always NULL on Fabric."],
-["blocking_session_id","Blocking session."],
+["blocking_session_id","Blocking session; NULL when not blocked. Below 0: -2 orphaned DTC, -3 deferred recovery, -4 latch owner unknown."],
 ["reads","Always NULL on Fabric."],
 ["writes","Always NULL on Fabric."],
 ["physical_reads","Always NULL on Fabric."],
@@ -430,7 +430,7 @@ BEGIN
 		, s.login_name
 		, r.wait_type + '':'' + CONVERT(varchar(20),r.wait_time) AS wait_info
 		, CAST(NULL AS bigint) AS CPU
-		, r.blocking_session_id
+		, NULLIF(r.blocking_session_id,0) AS blocking_session_id
 		, CAST(NULL AS bigint) AS reads
 		, CAST(NULL AS bigint) AS writes
 		, CAST(NULL AS bigint) AS physical_reads
