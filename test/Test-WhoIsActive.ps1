@@ -333,26 +333,26 @@ try {
         Assert-Condition ($logged.Rows[0].snapshots -eq 2 -and $logged.Rows[0].blocker_rows -eq 2 -and $logged.Rows[0].detailed_rows -eq 1) 'Each @destination_table call must log one snapshot with its optional columns.'
 
         # 128 two-byte UTF-8 characters: 256 bytes, which the log columns must hold (issue #14).
+
+        # Fabric leaves host_name empty, so only the program name can be checked end to end.
         $unicodeName = [string]::new([char]0x00E9,128)
         if ($UseAzLogin) {
             $unicodeBuilder = [System.Data.SqlClient.SqlConnectionStringBuilder]::new($builder.ConnectionString)
             $unicodeBuilder['Application Name'] = $unicodeName
-            $unicodeBuilder['Workstation ID'] = $unicodeName
             $unicodeConnection = [System.Data.SqlClient.SqlConnection]::new($unicodeBuilder.ConnectionString)
             $unicodeConnection.AccessToken = $accessToken
         }
         else {
             $unicodeBuilder = [System.Data.Odbc.OdbcConnectionStringBuilder]::new($builder.ConnectionString)
             $unicodeBuilder['APP'] = $unicodeName
-            $unicodeBuilder['WSID'] = $unicodeName
             $unicodeConnection = [System.Data.Odbc.OdbcConnection]::new($unicodeBuilder.ConnectionString)
         }
         try {
             $unicodeConnection.Open()
             $unicodeId = [int](Invoke-Query $unicodeConnection 'SELECT @@SPID AS session_id').Rows[0].session_id
             Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @filter_type = 'session', @filter = '$unicodeId', @destination_table = 'dbo.$logName'"
-            $roundTrip = Invoke-Query $monitor "SELECT program_name, host_name FROM dbo.$logName WHERE session_id = $unicodeId"
-            Assert-Condition ($roundTrip.Rows.Count -eq 1 -and $roundTrip.Rows[0].program_name -ceq $unicodeName -and $roundTrip.Rows[0].host_name -ceq $unicodeName) 'A 128-character Unicode program and host name must log and read back exactly.'
+            $roundTrip = Invoke-Query $monitor "SELECT program_name FROM dbo.$logName WHERE session_id = $unicodeId"
+            Assert-Condition ($roundTrip.Rows.Count -eq 1 -and $roundTrip.Rows[0].program_name -ceq $unicodeName) 'A 128-character Unicode program name must log and read back exactly.'
         }
         finally { $unicodeConnection.Dispose() }
     }
