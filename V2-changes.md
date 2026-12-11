@@ -36,8 +36,9 @@ which supersede the parts of this document that say otherwise:
   `cpu_time` was `-1` on every sample, and reads did not scale with work (see the
   README for the numbers).
 - **Lower-case name.** The procedure is `dbo.sp_whoisactive` and the file is
-  `sp_whoisactive.sql`. Fabric object names are case-sensitive, so existing
-  installs must drop `dbo.sp_WhoIsActive` themselves.
+  `sp_whoisactive.sql`. Fabric object names are case-sensitive by default, so the
+  install script drops the old `dbo.sp_WhoIsActive`, but only when it is a separate
+  object from the new procedure (never in a case-insensitive warehouse).
 - **Caller transactions verified.** Fabric Warehouse rejects `SET XACT_ABORT`, and
   a caught error inside a caller's transaction leaves it open and usable, so the
   `TRY/CATCH` fallbacks are safe inside caller transactions.
