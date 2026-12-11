@@ -252,6 +252,60 @@ Limitations:
   - sys.dm_os_tasks
   - sys.dm_db_session_space_usage
 
+## Using with AI agents
+
+AI assistants and agents (Copilot, Claude and others) are increasingly used to watch
+and troubleshoot workloads. `sp_whoisactive` gives an agent one call that answers
+"what is happening on this warehouse right now?", which QueryInsights and the
+workspace monitoring Eventhouse can't: both are history and lag behind.
+
+**Why it suits agents:**
+- **One call, one result set,** always the same 30 columns in the same order. There's
+  no need for the agent to work out DMV joins, statement offsets or blocking chains.
+- **Structured details:** locks, session settings and other details are JSON, which
+  agents can parse.
+- **Safe to run often:** it only reads, catches its own optional-read errors, and is
+  safe inside a transaction.
+
+**How to call it:** use any tool that can run T-SQL against the Warehouse SQL
+endpoint, such as a SQL or Fabric MCP server, or a Python script with `pyodbc`. Give
+the agent a read-only identity that can see the DMVs; it doesn't need permission to
+create or alter objects.
+
+```sql
+-- What's running, and is anything stuck?
+EXEC dbo.sp_whoisactive;
+
+-- Investigating blocking.
+EXEC dbo.sp_whoisactive @find_block_leaders = 1, @get_locks = 1, @get_transaction_info = 1;
+
+-- Everything, including idle sessions.
+EXEC dbo.sp_whoisactive @show_sleeping_spids = 2;
+```
+
+**Guidance to give the agent**, for example in its instructions or a skill:
+
+> - `status = running` with `wait_info` starting `EDC_EXEC` means the query is
+>   executing in the distributed engine. This is normal for long queries.
+> - `blocking_session_id` set, or `LCK_*` waits, means the request is blocked. Report
+>   the blocker's `session_id`, `login_name`, `sql_text` and `open_tran_count`. A
+>   sleeping blocker with an open transaction is a common cause.
+> - `eta_time` earlier than `collection_time` means the request has already run longer
+>   than its last successful run, so it may be stalled. `percent_complete` is an
+>   estimate, not a measurement; say so when you report it.
+> - `CPU`, `reads`, `writes` and `physical_reads` are always NULL on Fabric. Don't
+>   treat NULL as zero.
+> - For history (how long a query usually takes, what failed earlier, trends), query
+>   `queryinsights.exec_requests_history`, which lags by about 15 minutes. Use the
+>   workspace monitoring Eventhouse for other Fabric items. Join with `query_hash` or
+>   `dist_statement_id`.
+> - Don't kill sessions or change anything without asking the user first.
+
+**Typical prompts:**
+- *"Is anything blocked on my warehouse right now? Who is the head blocker?"*
+- *"The nightly load seems slow. Is it stalled or just busy?"*
+- *"Check every 5 minutes for 30 minutes and tell me if any query goes past its ETA."*
+
 ## Testing utility
 
 `test\Test-WhoIsActive.ps1` is an optional PowerShell utility for integration testing,
