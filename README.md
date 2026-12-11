@@ -41,14 +41,15 @@ then runs it once with default parameters. Installation requires permission to
 create or alter the procedure; monitoring requires access to the relevant DMVs.
 
 > **Upgrading from an earlier version:** the procedure is now named in lower case,
-> `dbo.sp_whoisactive`. Fabric Warehouse object names are case-sensitive (the catalog
-> collation is `Latin1_General_100_BIN2_UTF8`), so installing this script **does not
-> replace** an existing `dbo.sp_WhoIsActive`; the two would exist side by side. Drop
-> the old one and update any callers:
+> `dbo.sp_whoisactive`. Fabric Warehouse object names are case-sensitive by default
+> (catalog collation `Latin1_General_100_BIN2_UTF8`), so the old `dbo.sp_WhoIsActive`
+> would otherwise remain beside the new one. **The install script drops the old
+> `dbo.sp_WhoIsActive`** after creating the new procedure. Update any callers, and
+> re-grant any permissions you had on the old name.
 >
-> ```sql
-> DROP PROCEDURE IF EXISTS dbo.sp_WhoIsActive;
-> ```
+> The drop only happens when the old name is a separate object. In a warehouse created
+> with a case-insensitive collation, both names refer to the same procedure, which the
+> script simply upgrades in place; nothing is dropped.
 
 ## Usage
 

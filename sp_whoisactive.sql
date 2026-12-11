@@ -323,4 +323,13 @@ BEGIN
 END
 GO
 
+/* Remove V1's mixed-case dbo.sp_WhoIsActive. Fabric Warehouse names are case-sensitive by
+   default, so V1 would otherwise remain beside the new procedure. Only drop it when it is a
+   different object: in a case-insensitive warehouse both names resolve to the procedure just
+   created above, so nothing is dropped there. Update any callers to dbo.sp_whoisactive. */
+IF OBJECT_ID(N'dbo.sp_WhoIsActive') IS NOT NULL
+	AND OBJECT_ID(N'dbo.sp_WhoIsActive') <> OBJECT_ID(N'dbo.sp_whoisactive')
+	DROP PROCEDURE dbo.sp_WhoIsActive
+GO
+
 exec [dbo].[sp_whoisactive]
