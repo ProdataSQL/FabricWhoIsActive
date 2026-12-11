@@ -40,6 +40,12 @@ database and execute the whole file. It creates or updates `dbo.sp_whoisactive`,
 then runs it once with default parameters. Installation requires permission to
 create or alter the procedure; monitoring requires access to the relevant DMVs.
 
+The installed version is in the procedure's header comment (`Version: ...`). To check it:
+
+```sql
+SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.sp_whoisactive'));
+```
+
 > **Upgrading from an earlier version:** the procedure is now named in lower case,
 > `dbo.sp_whoisactive`. Fabric Warehouse object names are case-sensitive by default
 > (catalog collation `Latin1_General_100_BIN2_UTF8`), so the old `dbo.sp_WhoIsActive`
