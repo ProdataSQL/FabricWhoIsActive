@@ -1,17 +1,17 @@
 # Fabric WhoIsActive
-Fabric sp_WhoIsActive for real time SQL Monitoring
-Monitoring TSQL Script for Fabric DW with similar output to https://whoisactive.com/ which is created and maintained by fellow MCM 
-<a href="https://github.com/amachanic">Adam Machanic</a>, - probably the most widely used and known 3rd Party scripot for SqlDbEngine
+Fabric sp_whoisactive for real-time SQL monitoring.
+A monitoring T-SQL script for Fabric DW with output similar to https://whoisactive.com/, which is created and maintained by fellow MCM
+<a href="https://github.com/amachanic">Adam Machanic</a>: probably the most widely used and known third-party script for SqlDbEngine.
 
-If you haven't installed sp_WhoIsActive on all your SqlDbEngine, then its a must install. Adam's code is a master class in 
-design, TSQL coding and extensibility. A lesson in how to go from a basic script to a swiss army knife for instant performance and monitoring ;-)
+If you haven't installed sp_WhoIsActive on all your SqlDbEngine instances, it's a must-install. Adam's code is a master class in
+design, T-SQL coding and extensibility: a lesson in how to go from a basic script to a Swiss Army knife for instant performance monitoring ;-)
 
 This Fabric DW script just shows exec requests, sessions and SQL Statements. When coming from SqlDbEngine this adds some familiarity to monitoring.
 
 Maybe in the future we will use KQL and Log Analytics, but hopefully we get more DMVs to expand this type of solution.
 
 Features:
-- long runing queries
+- long-running queries
 - view query text
 - blocking session IDs, including sleeping sessions with open transactions
 - optional counts of directly and indirectly blocked sessions
@@ -30,8 +30,7 @@ Fabric cannot report as `NULL`, and keeps the history-based ETA as an approximat
 estimate (`@get_eta`). Fabric identifiers `query_hash`, `query_plan_hash`, `label`,
 and `dist_statement_id` are included.
 
-See [V2 changes and rationale](V2-changes.md) for the grouped column changes,
-compatibility notes, and the reasons behind each addition, removal, or adaptation.
+See [V2 changes](V2-changes.md) for the column changes, fixes, and how the ETA is kept safe.
 
 ## Installation
 
