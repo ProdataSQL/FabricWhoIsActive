@@ -23,12 +23,12 @@ Features:
 
 ## V2 changes: column consolidation
 
-V2 consolidates the output around Adam Machanic's column names and limits live
-diagnostics to front-end sessions, transactions, locks, and blocking. It enables
-missing Adam diagnostics, adapts XML output to JSON, and retains unavailable Adam
-runtime columns as `NULL`. Bob's history-based ETA is kept as an approximate,
-hardened estimate (`@get_eta`). Fabric identifier extensions expose `query_hash`,
-`query_plan_hash`, `label`, and `dist_statement_id`.
+V2 uses the familiar sp_WhoIsActive column names and focuses live diagnostics on
+front-end sessions, transactions, locks, and blocking. It adds optional transaction,
+lock, blocking-chain, and session-setting diagnostics (as JSON), keeps counters that
+Fabric cannot report as `NULL`, and keeps the history-based ETA as an approximate
+estimate (`@get_eta`). Fabric identifiers `query_hash`, `query_plan_hash`, `label`,
+and `dist_statement_id` are included.
 
 See [V2 changes and rationale](V2-changes.md) for the grouped column changes,
 compatibility notes, and the reasons behind each addition, removal, or adaptation.
@@ -87,8 +87,8 @@ duration of that individual statement or distributed execution.
 For idle sessions, elapsed time is the time since the last request ended (or login if no request has ended), `start_time` is that idle-start time, and `sql_text` is the last batch when connection metadata is accessible. Request identifiers and request-only fields are `NULL`.
 
 This procedure reports front-end sessions, transactions, locks, and blocking, not
-distributed execution telemetry. Adam's `CPU`, `reads`, `writes`, and
-`physical_reads` columns are retained as typed `NULL` values rather than
+distributed execution telemetry. The `CPU`, `reads`, `writes`, and
+`physical_reads` columns are kept as typed `NULL` values rather than
 misrepresenting front-end counters as distributed metrics. No memory or execution
 row-count metrics are collected. Distributed execution metrics must be obtained
 separately through QueryInsights, whose ingestion can lag by about 15 minutes.
@@ -148,11 +148,11 @@ request. `open_tran_count` is the session's open transaction count. With
 transaction, which need not be the active request's transaction when several exist.
 This can include an engine autocommit transaction even when the session's open
 transaction count is zero. If no mapped transaction is visible, or transaction
-collection is disabled, `tran_start_time` is `NULL`. Unlike Adam Machanic's
-SQL Server implementation, this is the transaction begin time, not the time of its
-first transaction log write.
+collection is disabled, `tran_start_time` is `NULL`. Unlike the SQL Server
+version, this is the transaction begin time, not the time of its first transaction
+log write.
 
-With `@get_transaction_info = 1`, Adam's `implicit_tran` column is `ON` if any
+With `@get_transaction_info = 1`, `implicit_tran` is `ON` if any
 visible session transaction is a read-write `implicit_transaction`, `OFF` if
 visible read-write transactions are explicit, and `NULL` if none is visible.
 It is `NULL` when collection is disabled. Identification covers all mapped
@@ -169,7 +169,7 @@ The collector uses indexed, session-local frontier tables, scoped to the call.
 Each discovered root/descendant pair is expanded once; the number of pairs can
 still grow quadratically on long chains, so collection remains opt-in.
 
-With `@get_additional_info = 1`, `additional_info` is JSON rather than Adam's XML.
+With `@get_additional_info = 1`, `additional_info` is JSON (the SQL Server version uses XML).
 It includes front-end session settings: `text_size`, `language`, `date_format`,
 `date_first`, the ANSI/arithabort/quoted-identifier flags,
 `transaction_isolation_level`, `lock_timeout`, and `deadlock_priority`.
@@ -179,11 +179,11 @@ details, connection subnodes, and task-level block details are not included.
 Disabled collection produces SQL `NULL`.
 
 With `@get_locks = 1`, `locks` summarizes `sys.dm_tran_locks` by session. `locks` is
-structured JSON, following the database/object/lock grouping of Adam Machanic's XML
-output rather than its exact XML schema. Database-level locks appear in each
+structured JSON, grouped by database, object, and lock like the SQL Server
+version's XML. Database-level locks appear in each
 database's `locks` array; other resources appear in `objects[].locks`. Equivalent
 resource/subtype/mode/status entries are grouped with a numeric `request_count`.
-Nonempty subtypes qualify `resource_type` as `type.subtype`, following Adam's naming.
+Nonempty subtypes qualify `resource_type` as `type.subtype`.
 Resource IDs are decimal JSON strings so 64-bit identifiers survive JavaScript
 parsing without rounding; database/object IDs and counts remain numbers.
 
