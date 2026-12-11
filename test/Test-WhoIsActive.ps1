@@ -6,7 +6,7 @@
 Optional integration-test utility for the Fabric version of dbo.sp_whoisactive.
 
 .DESCRIPTION
-Reuses three encrypted ODBC connections to check session filtering, transaction
+Reuses three encrypted connections (ODBC, or SqlClient with -UseAzLogin) to check session filtering, transaction
 diagnostics, JSON locks, and a controlled sleeping-blocker/DDL scenario.
 Synthetic DMV inputs also exercise boundary cases without replacing the procedure.
 
@@ -23,10 +23,21 @@ Fabric Warehouse SQL endpoint.
 Test Warehouse database containing dbo.sp_whoisactive.
 
 .PARAMETER User
-Entra user identity for interactive authentication when connections are opened.
+Entra user identity for interactive (ODBC sign-in window) authentication.
 
 .PARAMETER Driver
-Installed Microsoft ODBC SQL Server driver. Defaults to ODBC Driver 17 for SQL Server.
+Installed Microsoft ODBC SQL Server driver for interactive authentication.
+Defaults to ODBC Driver 17 for SQL Server.
+
+.PARAMETER UseAzLogin
+Signs in with the account already signed in to the Azure CLI (az login) instead
+of an interactive sign-in window. Gets one access token from
+'az account get-access-token' and opens the connections with SqlClient.
+Requires the Azure CLI. No ODBC driver is used in this mode.
+
+.PARAMETER TenantId
+Entra tenant for -UseAzLogin, when the warehouse is in a tenant other than the
+Azure CLI's default account. Passed to 'az account get-access-token --tenant'.
 
 .PARAMETER Deploy
 Installs the repository's sp_whoisactive.sql before testing. Without this switch,
@@ -35,6 +46,9 @@ the installed definition must already match the local file.
 .EXAMPLE
 .\test\Test-WhoIsActive.ps1 -Server '<SQL-endpoint>' -Database '<database>' -User '<Entra-user>' -Deploy
 
+.EXAMPLE
+.\test\Test-WhoIsActive.ps1 -Server '<SQL-endpoint>' -Database '<database>' -UseAzLogin -TenantId '<tenant-id>' -Deploy
+
 .NOTES
 Run only in a test database with permission to execute the procedure, query its
 DMVs, read its definition, and create/alter/drop the fixture table. Deploy also
@@ -42,12 +56,14 @@ requires permission to create or alter the procedure. Detailed coverage and
 remaining validation gaps are recorded in the accompanying commit description.
 #>
 
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Interactive')]
 param(
     [Parameter(Mandatory)][string]$Server,
     [Parameter(Mandatory)][string]$Database,
-    [Parameter(Mandatory)][string]$User,
-    [string]$Driver = 'ODBC Driver 17 for SQL Server',
+    [Parameter(Mandatory, ParameterSetName = 'Interactive')][string]$User,
+    [Parameter(ParameterSetName = 'Interactive')][string]$Driver = 'ODBC Driver 17 for SQL Server',
+    [Parameter(Mandatory, ParameterSetName = 'AzLogin')][switch]$UseAzLogin,
+    [Parameter(ParameterSetName = 'AzLogin')][string]$TenantId,
     [switch]$Deploy
 )
 
@@ -126,16 +142,37 @@ function Assert-LockJson {
     return $document
 }
 
-$builder = [System.Data.Odbc.OdbcConnectionStringBuilder]::new()
-$builder.Driver = $Driver
-$builder['Server'] = $Server
-$builder['Database'] = $Database
-$builder['UID'] = $User
-$builder['Authentication'] = 'ActiveDirectoryInteractive'
-$builder['Encrypt'] = 'yes'
-$builder['TrustServerCertificate'] = 'no'
-$builder['APP'] = 'FabricWhoIsActive.Diagnostics'
-$connections = [System.Collections.Generic.List[System.Data.Odbc.OdbcConnection]]::new()
+$accessToken = $null
+if ($UseAzLogin) {
+    # One token for all three connections; the run finishes well within its lifetime.
+    $azArguments = @('account','get-access-token','--resource','https://database.windows.net/',
+        '--query','accessToken','--output','tsv')
+    if ($TenantId) { $azArguments += @('--tenant',$TenantId) }
+    $accessToken = & az @azArguments
+    Assert-Condition ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($accessToken)) 'Cannot get an access token from the Azure CLI. Run az login (with --tenant if needed) first.'
+    $accessToken = $accessToken.Trim()
+    $builder = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
+    # PowerShell treats the builder as a dictionary, so set keywords rather than properties.
+    $builder['Data Source'] = $Server
+    $builder['Initial Catalog'] = $Database
+    $builder['Encrypt'] = $true
+    $builder['TrustServerCertificate'] = $false
+    $builder['Application Name'] = 'FabricWhoIsActive.Diagnostics'
+    # Like the ODBC path, give each role its own physical session.
+    $builder['Pooling'] = $false
+}
+else {
+    $builder = [System.Data.Odbc.OdbcConnectionStringBuilder]::new()
+    $builder.Driver = $Driver
+    $builder['Server'] = $Server
+    $builder['Database'] = $Database
+    $builder['UID'] = $User
+    $builder['Authentication'] = 'ActiveDirectoryInteractive'
+    $builder['Encrypt'] = 'yes'
+    $builder['TrustServerCertificate'] = 'no'
+    $builder['APP'] = 'FabricWhoIsActive.Diagnostics'
+}
+$connections = [System.Collections.Generic.List[System.Data.Common.DbConnection]]::new()
 $fixtureName = 'WhoIsActive_Test_' + [guid]::NewGuid().ToString('N').Substring(0,12)
 $fixture = "[dbo].[$fixtureName]"
 $fixtureCreated = $false
@@ -168,7 +205,13 @@ foreach ($actors in @(@(51,52,53),@(10001,52,53),@(1,2,3))) {
 try {
     # Keep three connections open for all cases instead of authenticating per query.
     foreach ($role in @('monitor','blocker','waiter')) {
-        $connection = [System.Data.Odbc.OdbcConnection]::new($builder.ConnectionString)
+        if ($UseAzLogin) {
+            $connection = [System.Data.SqlClient.SqlConnection]::new($builder.ConnectionString)
+            $connection.AccessToken = $accessToken
+        }
+        else {
+            $connection = [System.Data.Odbc.OdbcConnection]::new($builder.ConnectionString)
+        }
         $connections.Add($connection)
         $connection.Open()
         Write-Host "Opened $role connection."
@@ -230,8 +273,9 @@ try {
         '@find_block_leaders = NULL','@get_additional_info = NULL')) {
         $rejected = $false
         try { Invoke-Statement $monitor "EXEC dbo.sp_whoisactive $arguments" }
-        catch [System.Data.Odbc.OdbcException] {
-            $rejected = @($_.Exception.Errors | Where-Object NativeError -eq 50000).Count -gt 0
+        catch [System.Data.Common.DbException] {
+            # ODBC reports the THROW number as NativeError; SqlClient as Number.
+            $rejected = @($_.Exception.Errors | Where-Object { $_.NativeError -eq 50000 -or $_.Number -eq 50000 }).Count -gt 0
             if (-not $rejected) { throw }
         }
         Assert-Condition $rejected "Invalid arguments must be rejected: $arguments"

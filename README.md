@@ -268,6 +268,16 @@ driver, DMV access, and `VIEW DEFINITION` permission.
     -Server '<SQL-endpoint>' -Database '<database>' -User '<Entra-user>' -Deploy
 ```
 
+The default sign-in opens a Microsoft sign-in window through the ODBC driver. To
+reuse your Azure CLI sign-in instead (no window), run `az login` first and pass
+`-UseAzLogin`, adding `-TenantId` when the warehouse is in a tenant other than the
+CLI's default account. This mode connects with SqlClient and needs no ODBC driver:
+
+```powershell
+.\test\Test-WhoIsActive.ps1 `
+    -Server '<SQL-endpoint>' -Database '<database>' -UseAzLogin -TenantId '<tenant-id>' -Deploy
+```
+
 `-Deploy` requires permission to create or alter the procedure and installs the
 local SQL first. Omit it to test an existing installation; its definition must
 match the local source.
