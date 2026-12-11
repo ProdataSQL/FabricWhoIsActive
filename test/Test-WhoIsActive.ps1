@@ -3,7 +3,7 @@
 
 <#
 .SYNOPSIS
-Optional integration-test utility for the Fabric version of dbo.sp_WhoIsActive.
+Optional integration-test utility for the Fabric version of dbo.sp_whoisactive.
 
 .DESCRIPTION
 Reuses three encrypted ODBC connections to check session filtering, transaction
@@ -20,7 +20,7 @@ inspection instead of deleting an object whose ownership has not been establishe
 Fabric Warehouse SQL endpoint.
 
 .PARAMETER Database
-Test Warehouse database containing dbo.sp_WhoIsActive.
+Test Warehouse database containing dbo.sp_whoisactive.
 
 .PARAMETER User
 Entra user identity for interactive authentication when connections are opened.
@@ -29,7 +29,7 @@ Entra user identity for interactive authentication when connections are opened.
 Installed Microsoft ODBC SQL Server driver. Defaults to ODBC Driver 17 for SQL Server.
 
 .PARAMETER Deploy
-Installs the repository's sp_WhoIsActive.sql before testing. Without this switch,
+Installs the repository's sp_whoisactive.sql before testing. Without this switch,
 the installed definition must already match the local file.
 
 .EXAMPLE
@@ -145,7 +145,7 @@ $waitCommand = $null
 $failure = $null
 $cleanupFailures = [System.Collections.Generic.List[string]]::new()
 # Resolve relative to the utility, not the caller's current working directory.
-$procedurePath = Join-Path $PSScriptRoot '..\sp_WhoIsActive.sql'
+$procedurePath = Join-Path $PSScriptRoot '..\sp_whoisactive.sql'
 
 foreach ($actors in @(@(51,52,53),@(10001,52,53),@(1,2,3))) {
     $ids = @(Get-FixtureSessionIds -Excluded $actors)
@@ -186,13 +186,13 @@ try {
                 Invoke-Statement $monitor $batch
             }
         }
-        Write-Host 'Deployed dbo.sp_WhoIsActive.'
+        Write-Host 'Deployed dbo.sp_whoisactive.'
     }
 
     # Prevent a mixed run of installed SQL and different local serializer/body fixtures.
-    $procedureBatches = @($batches | Where-Object { $_ -match '(?im)^CREATE OR ALTER PROCEDURE \[dbo\]\.\[sp_WhoIsActive\]' })
+    $procedureBatches = @($batches | Where-Object { $_ -match '(?im)^CREATE OR ALTER PROCEDURE \[dbo\]\.\[sp_whoisactive\]' })
     Assert-Condition ($procedureBatches.Count -eq 1) 'The local procedure batch must be identified exactly once.'
-    $definition = Invoke-Query $monitor "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.sp_WhoIsActive')) AS definition"
+    $definition = Invoke-Query $monitor "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.sp_whoisactive')) AS definition"
     Assert-Condition ($definition.Rows[0].definition -is [string]) 'Cannot read the installed procedure definition. Deploy it or grant VIEW DEFINITION before testing.'
     $declaration = '(?im)^(?:CREATE(?:\s+OR\s+ALTER)?|ALTER)\s+PROCEDURE'
     $expectedDefinition = [regex]::Replace($procedureBatches[0].Trim().Replace("`r`n","`n"),$declaration,'CREATE PROCEDURE')
@@ -200,23 +200,24 @@ try {
     Assert-Condition ($actualDefinition -ceq $expectedDefinition) 'Installed procedure differs from the local source. Use -Deploy before testing.'
     Write-Host 'PASS: installed and local procedure definitions match.'
 
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive'
     $expectedColumns = @(
         'dd hh:mm:ss.mss','session_id','sql_text','login_name','wait_info','CPU',
         'blocking_session_id','reads','writes','physical_reads','status','open_tran_count',
-        'percent_complete','host_name','database_name','program_name','start_time',
+        'percent_complete','eta_time','host_name','database_name','program_name','start_time',
         'login_time','request_id','query_plan_hash','query_hash','collection_time',
         'tran_start_time','locks','implicit_tran','blocked_session_count','additional_info',
         'label','dist_statement_id'
     )
-    Assert-Condition (($rows.Columns.ColumnName -join ',') -ceq ($expectedColumns -join ',')) 'Output must contain the supported Adam columns and valid inherited identifiers, without ETA.'
+    Assert-Condition (($rows.Columns.ColumnName -join ',') -ceq ($expectedColumns -join ',')) 'Output must contain the supported Adam columns, the approximate ETA columns, and valid inherited identifiers.'
     Assert-Condition ($rows.Select("session_id = $monitorId").Count -eq 0) 'Monitor must exclude itself.'
     Assert-Condition ($rows.Select("session_id = $blockerId OR session_id = $waiterId").Count -eq 0) 'Default output must exclude ordinary idle sessions.'
-    Assert-Condition ($rows.Select('cpu IS NOT NULL OR reads IS NOT NULL OR writes IS NOT NULL OR physical_reads IS NOT NULL OR percent_complete IS NOT NULL').Count -eq 0) 'Front-end output must not claim distributed execution metrics.'
+    Assert-Condition ($rows.Select('cpu IS NOT NULL OR reads IS NOT NULL OR writes IS NOT NULL OR physical_reads IS NOT NULL').Count -eq 0) 'Front-end output must not claim distributed execution metrics.'
+    Assert-Condition ($rows.Select('percent_complete >= 100 OR percent_complete < 0').Count -eq 0) 'Approximate percent_complete must stay below 100 and is NULL when the history is exceeded.'
     Assert-Condition ($rows.Select('implicit_tran IS NOT NULL OR blocked_session_count IS NOT NULL OR additional_info IS NOT NULL').Count -eq 0) 'Optional front-end diagnostics must be NULL when disabled.'
     Write-Host 'PASS: default schema and front-end-only diagnostics.'
 
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 2'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2'
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'All-session mode must include the first idle connection exactly once.'
     Assert-Condition ($rows.Select("session_id = $waiterId").Count -eq 1) 'All-session mode must include the second idle connection exactly once.'
     foreach ($row in $rows.Select("session_id = $blockerId OR session_id = $waiterId")) {
@@ -228,7 +229,7 @@ try {
         '@get_transaction_info = NULL','@get_locks = NULL',
         '@find_block_leaders = NULL','@get_additional_info = NULL')) {
         $rejected = $false
-        try { Invoke-Statement $monitor "EXEC dbo.sp_WhoIsActive $arguments" }
+        try { Invoke-Statement $monitor "EXEC dbo.sp_whoisactive $arguments" }
         catch [System.Data.Odbc.OdbcException] {
             $rejected = @($_.Exception.Errors | Where-Object NativeError -eq 50000).Count -gt 0
             if (-not $rejected) { throw }
@@ -310,7 +311,7 @@ CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(n)
     # Execute controlled copies of the production body; never install these DMV fixtures.
     $bodyMatch = [regex]::Match($source,'(?s)\bAS\s+BEGIN\s*(?<body>.*)\r?\nEND\s*\r?\nGO')
     Assert-Condition $bodyMatch.Success 'The production body must be located for controlled DMV fixtures.'
-    $body = "DECLARE @find_block_leaders bit=0,@get_additional_info bit=0;`n" + $bodyMatch.Groups['body'].Value
+    $body = "DECLARE @find_block_leaders bit=0,@get_additional_info bit=0,@get_eta bit=0;`n" + $bodyMatch.Groups['body'].Value
 
     $nativeBody = $body.Replace('s.session_id <> @@SPID','s.session_id = @@SPID').Replace(
         "s.session_id,r.request_id'","s.session_id,r.request_id OPTION(LABEL=''WhoIsActiveNativeLabelProbe'')'")
@@ -449,7 +450,7 @@ WHERE blocking_session_id > 0 AND session_id <> blocking_session_id
     Assert-Condition ($rows.Select("session_id = $waiterId")[0].blocked_session_count -eq 1) 'Separate blocking chains must stay separate.'
     Write-Host 'PASS: transitive blocking counts, branches, duplicates, cycles, and independent chains.'
 
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 2, @get_additional_info = 1'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @get_additional_info = 1'
     $idle = $rows.Select("session_id = $blockerId")[0]
     $info = ConvertFrom-Json -InputObject $idle.additional_info -ErrorAction Stop
     $settings = (Invoke-Query $blocker 'SELECT text_size,language,date_format,date_first,transaction_isolation_level,lock_timeout FROM sys.dm_exec_sessions WHERE session_id=@@SPID').Rows[0]
@@ -501,30 +502,30 @@ INNER JOIN (VALUES
     }
     Write-Host 'PASS: idle diagnostics without connection metadata (simulated capability, not a permission test).'
 
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive'
     $idle = @($rows.Select("session_id = $blockerId"))
     Assert-Condition ($idle.Count -eq 1) 'Default output must include an idle session with an open transaction.'
     Assert-Condition ($idle[0].status -eq 'sleeping' -and $idle[0].open_tran_count -gt 0) 'Idle transaction must have sleeping status and a positive transaction count.'
     Assert-Condition ($idle[0].sql_text -is [string] -and $idle[0].sql_text.Contains($fixtureName)) 'Idle transaction must show its last batch.'
     Assert-Condition ($idle[0].request_id -is [DBNull]) 'Idle session must not inherit a request identifier.'
     Assert-Condition ($idle[0].tran_start_time -is [DBNull] -and $idle[0].locks -is [DBNull]) 'Optional diagnostics must be NULL when disabled.'
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 0'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 0'
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Active-only mode must exclude idle transactions.'
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 0, @get_transaction_info = 1, @get_locks = 1'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 0, @get_transaction_info = 1, @get_locks = 1'
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Active-only diagnostics must work without the connection-metadata join.'
     Write-Host 'PASS: idle transaction visibility, last SQL text, and active-only mode.'
 
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @get_transaction_info = 1'
     $idle = @($rows.Select("session_id = $blockerId"))
     Assert-Condition ($idle.Count -eq 1 -and $idle[0].tran_start_time -is [datetime] -and $idle[0].locks -is [DBNull]) 'Transaction-only mode must work without lock collection.'
     Assert-Condition ($idle[0].implicit_tran -eq 'OFF') 'An explicit user transaction must report implicit_tran OFF.'
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_locks = 1'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @get_locks = 1'
     $idle = @($rows.Select("session_id = $blockerId"))
     Assert-Condition ($idle.Count -eq 1 -and $idle[0].tran_start_time -is [DBNull]) 'Lock-only mode must work without transaction collection.'
     $null = Assert-LockJson $idle[0]
     Write-Host 'PASS: independent optional diagnostic modes.'
 
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @get_transaction_info = 1, @get_locks = 1'
     $idle = @($rows.Select("session_id = $blockerId"))
     Assert-Condition ($idle.Count -eq 1) 'Diagnostic joins must not duplicate the idle session.'
     Assert-Condition ($idle[0].tran_start_time -is [datetime]) 'Transaction start must be available.'
@@ -534,7 +535,7 @@ INNER JOIN (VALUES
 
     try {
         Invoke-Statement $blocker "SET IMPLICIT_TRANSACTIONS ON; DECLARE @touch int; SELECT TOP(1) @touch = 1 FROM $fixture;"
-        $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1'
+        $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @get_transaction_info = 1'
         $idle = @($rows.Select("session_id = $blockerId"))
         Assert-Condition ($idle.Count -eq 1 -and $idle[0].implicit_tran -eq 'ON') 'A real implicit transaction must report implicit_tran ON.'
     }
@@ -543,7 +544,7 @@ INNER JOIN (VALUES
     }
     Write-Host 'PASS: explicit and implicit transaction identification.'
 
-    $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive'
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0) 'Idle session must disappear after rollback.'
     Write-Host 'PASS: transaction cleanup removes the idle session.'
 
@@ -563,7 +564,7 @@ INNER JOIN (VALUES
     $pollTimer = [System.Diagnostics.Stopwatch]::StartNew()
     while ($pollTimer.Elapsed.TotalSeconds -lt 30) {
         Start-Sleep -Milliseconds 250
-        $rows = Invoke-Query $monitor 'EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1, @find_block_leaders = 1, @get_additional_info = 1'
+        $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @get_transaction_info = 1, @get_locks = 1, @find_block_leaders = 1, @get_additional_info = 1'
         $waiting = @($rows.Select("session_id = $waiterId"))
         if ($waiting.Count -eq 1 -and $waiting[0].blocking_session_id -eq $blockerId) {
             $blocked = $true
@@ -583,7 +584,7 @@ INNER JOIN (VALUES
     Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'Sleeping blocker must remain visible alongside the blocked request.'
     $leader = $rows.Select("session_id = $blockerId")[0]
     foreach ($arguments in @('@show_sleeping_spids = 0','@show_sleeping_spids = 0, @get_transaction_info = 1, @get_locks = 1, @find_block_leaders = 1, @get_additional_info = 1')) {
-        $activeRows = Invoke-Query $monitor "EXEC dbo.sp_WhoIsActive $arguments"
+        $activeRows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive $arguments"
         Assert-Condition ($activeRows.Select("session_id = $waiterId").Count -eq 1) 'Active-only mode must include the blocked request exactly once.'
         Assert-Condition ($activeRows.Select("session_id = $blockerId").Count -eq 0) 'Active-only mode must exclude the sleeping blocker.'
     }

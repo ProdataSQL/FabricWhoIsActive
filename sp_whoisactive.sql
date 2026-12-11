@@ -1,23 +1,24 @@
-/****** Object:  StoredProcedure [dbo].[sp_WhoIsActive]    Script Date: 15/06/2024 09:20:07 ******/
+/****** Object:  StoredProcedure [dbo].[sp_whoisactive]    Script Date: 15/06/2024 09:20:07 ******/
 SET ANSI_NULLS ON
 GO
 
 SET QUOTED_IDENTIFIER ON
 GO
 /*********************************************************************************************
-Fabric sp_WhoIsActive by Bob Duffy. bob@prodata.ie
+Fabric sp_whoisactive by Bob Duffy. bob@prodata.ie
 
 This is based on the SqlDbEngine sp_WhoIsActive 
 (C) 2007-2018, Adam Machanic
 http://whoisactive.com
 
 *********************************************************************************************/
-CREATE OR ALTER PROCEDURE [dbo].[sp_WhoIsActive]
+CREATE OR ALTER PROCEDURE [dbo].[sp_whoisactive]
 	@show_sleeping_spids tinyint = 1,
 	@get_transaction_info bit = 0,
 	@get_locks bit = 0,
 	@find_block_leaders bit = 0,
-	@get_additional_info bit = 0
+	@get_additional_info bit = 0,
+	@get_eta bit = 1
 AS
 BEGIN
 	SET NOCOUNT ON;
@@ -25,7 +26,7 @@ BEGIN
 	IF @show_sleeping_spids IS NULL OR @show_sleeping_spids NOT IN (0,1,2)
 		THROW 50000, '@show_sleeping_spids must be 0, 1, or 2.', 1;
 	IF @get_transaction_info IS NULL OR @get_locks IS NULL
-		OR @find_block_leaders IS NULL OR @get_additional_info IS NULL
+		OR @find_block_leaders IS NULL OR @get_additional_info IS NULL OR @get_eta IS NULL
 		THROW 50000, 'Diagnostic flags cannot be NULL.', 1;
 
 	DECLARE @can_read_connections bit = 0
@@ -33,6 +34,47 @@ BEGIN
 	DECLARE @ctes nvarchar(max) = N''
 	DECLARE @collection_time datetime
 	DECLARE @blocking_counts nvarchar(max) = N'[]'
+	DECLARE @eta_history nvarchar(max) = N'[]'
+
+	/* ETA estimate (approximate): the elapsed time of the most recent successful execution of the
+	   same query_hash in this warehouse's QueryInsights history. It is NOT a measure of completed
+	   work: data volume, contention, capacity and caching all change run time, QueryInsights lags
+	   by ~15 minutes, and only the current database's history is searched. DMVs and user tables
+	   cannot be joined directly, so the history is handed to the live query as JSON.
+	   Only the last 14 days of history are searched, which covers weekly jobs and keeps each
+	   call cheap on warehouses with long, busy history.
+	   Any failure here (no permission, QueryInsights unavailable) leaves the ETA columns NULL
+	   rather than failing basic session monitoring. */
+	IF @get_eta = 1
+	BEGIN
+		BEGIN TRY
+			DECLARE @active_hashes nvarchar(max)
+			SELECT @active_hashes = N'[' + STRING_AGG(CONVERT(nvarchar(max),
+				N'"' + CONVERT(nvarchar(18),r.query_hash,1) + N'"'),N',') + N']'
+			FROM sys.dm_exec_requests r
+			WHERE r.session_id <> @@SPID AND r.query_hash IS NOT NULL AND r.database_id = DB_ID()
+
+			IF @active_hashes IS NOT NULL
+				EXEC sys.sp_executesql N'
+				SELECT @eta_history = N''['' + COALESCE(STRING_AGG(CONVERT(nvarchar(max),
+					JSON_OBJECT(''query_hash'':h.query_hash,''time_ms'':h.total_elapsed_time_ms)),N'',''),N'''') + N'']''
+				FROM (
+					SELECT h0.query_hash, h0.total_elapsed_time_ms,
+						ROW_NUMBER() OVER (PARTITION BY h0.query_hash ORDER BY h0.start_time DESC) AS recency
+					FROM queryinsights.exec_requests_history h0
+					WHERE h0.status = ''Succeeded'' AND h0.total_elapsed_time_ms > 0
+						AND h0.start_time >= DATEADD(day,-14,GETDATE())
+						AND h0.query_hash IN (SELECT a.[value] FROM OPENJSON(@active_hashes) a)
+				) h
+				WHERE h.recency = 1',
+					N'@active_hashes nvarchar(max), @eta_history nvarchar(max) OUTPUT',
+					@active_hashes = @active_hashes, @eta_history = @eta_history OUTPUT
+		END TRY
+		BEGIN CATCH
+			SET @eta_history = N'[]'
+		END CATCH
+		SET @eta_history = COALESCE(@eta_history,N'[]')
+	END
 
 	IF @find_block_leaders = 1
 	BEGIN
@@ -205,7 +247,16 @@ BEGIN
 		, CAST(NULL AS bigint) AS physical_reads
 		, COALESCE(r.status,s.status) AS status
 		, s.open_transaction_count AS open_tran_count
-		, CAST(NULL AS real) AS percent_complete
+		, ' + CASE WHEN @get_eta = 1 THEN
+			--Engine-reported progress wins when the engine provides it; otherwise estimate from history.
+			N'COALESCE(CASE WHEN r.percent_complete > 0 AND r.percent_complete < 100
+					THEN CAST(r.percent_complete AS real) END,
+				CASE WHEN eta.time_ms >= 100 AND r.total_elapsed_time < eta.time_ms
+					THEN CAST(100.0 * r.total_elapsed_time / eta.time_ms AS real) END)'
+			ELSE N'CAST(NULL AS real)' END + N' AS percent_complete
+		, ' + CASE WHEN @get_eta = 1 THEN
+			N'CASE WHEN eta.time_ms >= 100 THEN DATEADD(second,CONVERT(int,eta.time_ms / 1000),r.start_time) END'
+			ELSE N'CAST(NULL AS datetime)' END + N' AS eta_time
 		, s.host_name
 		, DB_NAME(COALESCE(r.database_id,s.database_id)) AS database_name
 		, s.program_name
@@ -255,6 +306,9 @@ BEGIN
 		N'LEFT JOIN lock_info lk ON lk.session_id = s.session_id' ELSE N'' END + N'
 	' + CASE WHEN @find_block_leaders = 1 THEN
 		N'LEFT JOIN blocking_info bk ON bk.blocking_session_id = s.session_id' ELSE N'' END + N'
+	' + CASE WHEN @get_eta = 1 THEN
+		N'LEFT JOIN OPENJSON(@eta_history) WITH (query_hash nvarchar(18),time_ms bigint) eta
+			ON eta.query_hash = CONVERT(nvarchar(18),r.query_hash,1) AND r.database_id = DB_ID()' ELSE N'' END + N'
 	WHERE s.session_id <> @@SPID AND s.is_user_process = 1
 		AND (s.program_name IS NULL OR s.program_name <> ''QueryInsights'')
 		AND (r.session_id IS NOT NULL OR @show_sleeping_spids = 2
@@ -263,10 +317,10 @@ BEGIN
 
 	SET @collection_time = GETDATE()
 	EXEC sys.sp_executesql @sql,
-		N'@show_sleeping_spids tinyint, @collection_time datetime, @blocking_counts nvarchar(max)',
+		N'@show_sleeping_spids tinyint, @collection_time datetime, @blocking_counts nvarchar(max), @eta_history nvarchar(max)',
 		@show_sleeping_spids = @show_sleeping_spids, @collection_time = @collection_time,
-		@blocking_counts = @blocking_counts
+		@blocking_counts = @blocking_counts, @eta_history = @eta_history
 END
 GO
 
-exec [dbo].[sp_WhoIsActive]
+exec [dbo].[sp_whoisactive]
