@@ -433,13 +433,13 @@ more than a day before the window are not included, which keeps the scan short.
 | `@filter`, `@filter_type` | `''`, `'session'` | `session`, `program`, `database`, `login`, `label`, `query_hash`, `statement_id` or `command`; text types take `%` and `_` wildcards and ignore case |
 | `@not_filter`, `@not_filter_type` | `''`, `'session'` | The same, to exclude |
 | `@min_duration_ms` | `0` | Hide shorter statements |
-| `@status` | `''` | `Succeeded`, `Failed` or `Canceled` |
+| `@status` | `''` | `Succeeded`, `Failed`, `Canceled`, or `Logged` (see below) |
 | `@show_system_spids`, `@show_procedural` | `0` | See above |
 | `@group_by_query` | `0` | One row per `query_hash`: runs, failed and canceled runs, average, minimum, maximum and total duration, total CPU, data scanned, and the latest run's details |
 | `@get_resource_info` | `1` | CPU, data scanned, `row_count` and `result_cache_hit` |
 | `@get_outer_command` | `0` | `sql_command` shows the procedure call that ran the statement, with its parameter values |
 | `@get_session_info` | `0` | Session start time and settings. QueryInsights records a session only after it disconnects, so these are `NULL` for sessions still connected. |
-| `@whoisactive_log` | `''` | A `sp_whoisactive` log table, for blocking and waits captured live |
+| `@whoisactive_log` | `''` | A `sp_whoisactive` log table: adds blocking and waits captured live, and statements not in history yet (see below) |
 | `@sort_order`, `@top` | `''`, `1000` | As in `sp_whoisactive` |
 | `@destination_table`, `@return_schema`, `@schema`, `@help` | | As in `sp_whoisactive` |
 
@@ -455,18 +455,32 @@ call with its parameters, which the live DMVs can't.
   can take up to 15 minutes to show a statement; in testing it took between 30
   seconds and 5 minutes. The `history_complete_until` column gives the latest
   `end_time` ingested, so a statement missing after that time may not have arrived
-  yet. Use `sp_whoisactive` for anything current.
-- **Blocking, waits and locks.** QueryInsights doesn't record them. If you
-  [log `sp_whoisactive` snapshots](#logging-snapshots-to-a-table-21), pass the log
-  table as `@whoisactive_log`: rows are matched on `dist_statement_id` and gain
-  `blocking_session_ids`, `wait_info`, `blocked_session_count` and the number of
-  `logged_snapshots`.
-
-  ```sql
-  EXEC dbo.sp_whowasactive @minutes = 1440, @min_duration_ms = 60000,
-      @whoisactive_log = 'dbo.whoisactive_log';
-  ```
+  yet. Use `sp_whoisactive` for anything current, or the log below to fill the gap.
+- **Blocking, waits and locks.** QueryInsights doesn't record them.
 - **Host name**, and anything older than QueryInsights keeps (30 days).
+
+**Filling both gaps with the `sp_whoisactive` log.** If you
+[log `sp_whoisactive` snapshots](#logging-snapshots-to-a-table-21), for example
+every minute from a pipeline or notebook, pass the log table as `@whoisactive_log`:
+
+- Rows are matched on `dist_statement_id` and gain `blocking_session_ids`,
+  `wait_info`, `blocked_session_count` and the number of `logged_snapshots`.
+- Statements the log saw that history doesn't have yet (still running, or finished
+  but not ingested) are added with `status = 'Logged'`. Their duration runs from the
+  request's start to the last snapshot, `end_time` is `NULL`, and the history-only
+  columns (`CPU`, data scanned, `row_count`, `statement_type`) are `NULL`. Once
+  QueryInsights ingests a statement, its `Logged` row is replaced by the history row,
+  so each statement appears once. `@status = 'Logged'` shows only these rows.
+
+The log only catches statements that were running when a snapshot was taken, so
+statements shorter than the logging interval can still be missing until QueryInsights
+has them.
+
+```sql
+-- Everything over a minute in the last day, including what history doesn't have yet.
+EXEC dbo.sp_whowasactive @minutes = 1440, @min_duration_ms = 60000,
+    @whoisactive_log = 'dbo.whoisactive_log';
+```
 
 **Performance.** On a test warehouse, a default call took about 700 ms and returned
 1,000 rows. About 400 ms of that is the `history_complete_until` lookup, which is

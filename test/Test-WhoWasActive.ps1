@@ -230,11 +230,14 @@ try {
     }
     $logged = Invoke-Query $monitor "SELECT COUNT(*) AS n FROM dbo.$logName WHERE session_id = $waiterId AND blocking_session_id = $blockerId AND dist_statement_id IS NOT NULL"
     Assert-Condition ($logged.Rows[0].n -ge 1) 'sp_whoisactive must log the blocked ALTER TABLE with its statement ID.'
+    # Still running, so not in history: the log supplies it with status Logged.
+    $gap = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @minutes = 30, @whoisactive_log = 'dbo.$logName', @status = 'logged', @filter_type = 'command', @filter = 'ALTER TABLE dbo.$fixtureName%'"
+    Assert-Condition ($gap.Rows.Count -eq 1 -and $gap.Rows[0].status -eq 'Logged' -and $gap.Rows[0].end_time -is [DBNull] -and $gap.Rows[0].blocking_session_ids -eq [string]$blockerId -and $gap.Rows[0].session_id -eq $waiterId) 'A running statement in the sp_whoisactive log must be returned with status Logged.'
     Invoke-Statement $blocker 'ROLLBACK'
     $null = Wait-Job -Job $job -Timeout 60
     Assert-Condition ($job.State -eq 'Completed') 'The blocked ALTER TABLE must finish after the rollback.'
     Remove-Job -Job $job -Force; $job = $null
-    Write-Host 'PASS: workload ran and sp_whoisactive logged the blocked statement.'
+    Write-Host 'PASS: workload ran, sp_whoisactive logged the blocked statement, and it shows as Logged before history has it.'
 
     # Wait for QueryInsights to ingest it.
     $window = "@start_time = '$($workloadStart.AddMinutes(-1).ToString('yyyy-MM-dd HH:mm:ss'))'"
@@ -273,12 +276,15 @@ try {
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @at_time = '$($middle.ToString('yyyy-MM-dd HH:mm:ss.ffffff'))'"
     Assert-Condition (@($rows.Select("dist_statement_id = '$($alter.dist_statement_id)'")).Count -eq 1) '@at_time must include the statement running at that moment.'
     Assert-Condition (@($rows.Rows | Where-Object { $_.start_time -gt $middle -or $_.end_time -lt $middle }).Count -eq 0) '@at_time must return only statements running at that moment.'
-    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @min_duration_ms = 2000, @filter_type = 'command', @filter = '%$fixtureName%'"
-    Assert-Condition (@($rows.Rows | Where-Object { $_.dist_statement_id -eq $alter.dist_statement_id }).Count -eq 1 -and @($rows.Rows | Where-Object { $_.label -like "${label}*" }).Count -eq 0) '@min_duration_ms must keep the blocked ALTER TABLE and drop the quick statements.'
+    # Threshold from the blocked statement's own duration, so a slow run of a quick statement can't break the check.
+    $toMs = { param($d) $p = $d -split '[ :.]'; (((([long]$p[0] * 24 + $p[1]) * 60 + $p[2]) * 60 + $p[3]) * 1000) + [long]$p[4] }
+    $alterMs = & $toMs $alter.'dd hh:mm:ss.mss'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @min_duration_ms = $alterMs, @filter_type = 'command', @filter = '%$fixtureName%'"
+    Assert-Condition (@($rows.Rows | Where-Object { $_.dist_statement_id -eq $alter.dist_statement_id }).Count -eq 1 -and @($rows.Rows | Where-Object { (& $toMs $_.'dd hh:mm:ss.mss') -lt $alterMs }).Count -eq 0) '@min_duration_ms must keep the blocked ALTER TABLE and drop shorter statements.'
     Write-Host 'PASS: @at_time window and minimum duration.'
 
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'command', @filter = 'ALTER TABLE dbo.$fixtureName%', @whoisactive_log = 'dbo.$logName'"
-    Assert-Condition ($rows.Rows[0].blocking_session_ids -eq [string]$blockerId -and $rows.Rows[0].logged_snapshots -ge 1 -and $rows.Rows[0].wait_info -like 'LCK_M_SCH_M*') 'The sp_whoisactive log join must show the blocker, wait, and snapshot count.'
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].status -eq 'Succeeded' -and $rows.Rows[0].blocking_session_ids -eq [string]$blockerId -and $rows.Rows[0].logged_snapshots -ge 1 -and $rows.Rows[0].wait_info -like 'LCK_M_SCH_M*') 'Once ingested, the statement must appear once, from history, with the blocker, wait, and snapshot count from the log.'
     Write-Host 'PASS: join to the sp_whoisactive log.'
 
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}_proc', @get_outer_command = 1, @get_session_info = 1"
