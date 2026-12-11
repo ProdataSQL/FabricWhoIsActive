@@ -327,9 +327,9 @@ try {
     Assert-Condition ($createTable.StartsWith("CREATE TABLE [dbo].[$logName]")) '@return_schema must describe the destination table.'
     try {
         Invoke-Statement $monitor $createTable
-        Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = 'dbo.$logName', @get_outer_command = 1, @get_locks = 1"
+        Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = 'dbo.$logName', @get_outer_command = 1, @get_locks = 1, @get_additional_info = 1"
         Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = '$Database.dbo.$logName'"
-        $logged = Invoke-Query $monitor "SELECT COUNT(DISTINCT collection_time) AS snapshots,SUM(CASE WHEN session_id = $blockerId THEN 1 ELSE 0 END) AS blocker_rows,SUM(CASE WHEN session_id = $blockerId AND sql_command IS NOT NULL AND locks LIKE '{%' THEN 1 ELSE 0 END) AS detailed_rows FROM dbo.$logName"
+        $logged = Invoke-Query $monitor "SELECT COUNT(DISTINCT collection_time) AS snapshots,SUM(CASE WHEN session_id = $blockerId THEN 1 ELSE 0 END) AS blocker_rows,SUM(CASE WHEN session_id = $blockerId AND sql_command IS NOT NULL AND locks LIKE '{%' AND additional_info LIKE '{%' THEN 1 ELSE 0 END) AS detailed_rows FROM dbo.$logName"
         Assert-Condition ($logged.Rows[0].snapshots -eq 2 -and $logged.Rows[0].blocker_rows -eq 2 -and $logged.Rows[0].detailed_rows -eq 1) 'Each @destination_table call must log one snapshot with its optional columns.'
 
         # 128 two-byte UTF-8 characters: 256 bytes, which the log columns must hold (issue #14).

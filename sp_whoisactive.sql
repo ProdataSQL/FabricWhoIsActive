@@ -549,8 +549,8 @@ BEGIN
 		''login_time'':x.login_time,''request_id'':x.request_id,
 		''query_plan_hash'':CONVERT(varchar(18),x.query_plan_hash,1),
 		''query_hash'':CONVERT(varchar(18),x.query_hash,1),''collection_time'':x.collection_time,
-		''tran_start_time'':x.tran_start_time,''locks'':x.locks,''implicit_tran'':x.implicit_tran,
-		''blocked_session_count'':x.blocked_session_count,''additional_info'':x.additional_info,
+		''tran_start_time'':x.tran_start_time,''locks'':JSON_QUERY(x.locks),''implicit_tran'':x.implicit_tran,
+		''blocked_session_count'':x.blocked_session_count,''additional_info'':JSON_QUERY(x.additional_info),
 		''label'':x.label,''dist_statement_id'':x.dist_statement_id,''sql_command'':x.sql_command)),N'','') + N'']''
 	FROM (' + @sql + N'
 	) x;
@@ -571,8 +571,8 @@ BEGIN
 			writes bigint,physical_reads bigint,status nvarchar(30),open_tran_count int,percent_complete real,
 			eta_time datetime2(3),host_name nvarchar(128),database_name nvarchar(128),program_name nvarchar(128),
 			start_time datetime2(3),login_time datetime2(3),request_id int,query_plan_hash varchar(18),
-			query_hash varchar(18),collection_time datetime2(3),tran_start_time datetime2(3),locks nvarchar(max),
-			implicit_tran varchar(3),blocked_session_count int,additional_info nvarchar(max),label nvarchar(4000),
+			query_hash varchar(18),collection_time datetime2(3),tran_start_time datetime2(3),locks nvarchar(max) AS JSON,
+			implicit_tran varchar(3),blocked_session_count int,additional_info nvarchar(max) AS JSON,label nvarchar(4000),
 			dist_statement_id uniqueidentifier,sql_command nvarchar(max)) j' END
 
 	SET @collection_time = GETDATE()
