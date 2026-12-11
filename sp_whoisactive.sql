@@ -40,142 +40,151 @@ AS
 BEGIN
 	SET NOCOUNT ON;
 
+	/* Each call on Fabric costs time in proportion to this procedure's statements and text,
+	   whether they run or not. Keep it lean: checks are one expression, help is compact JSON,
+	   and rarely used options (sort parsing, logging) are text run only when needed. */
+	DECLARE @error nvarchar(400) = CASE
+			WHEN @show_sleeping_spids IS NULL OR @show_sleeping_spids NOT IN (0,1,2)
+				THEN N'@show_sleeping_spids must be 0, 1, or 2.'
+			WHEN @get_transaction_info IS NULL OR @get_locks IS NULL
+				OR @find_block_leaders IS NULL OR @get_additional_info IS NULL OR @get_eta IS NULL
+				OR @show_own_spid IS NULL OR @show_system_spids IS NULL OR @get_full_inner_text IS NULL
+				OR @get_outer_command IS NULL OR @return_schema IS NULL OR @help IS NULL
+				THEN N'Diagnostic flags cannot be NULL.'
+			WHEN @filter IS NULL OR @not_filter IS NULL OR @sort_order IS NULL OR @destination_table IS NULL
+				THEN N'@filter, @not_filter, @sort_order, and @destination_table cannot be NULL; use an empty string.'
+			WHEN @filter_type IS NULL OR LOWER(@filter_type) NOT IN ('session','program','database','login','host')
+				OR @not_filter_type IS NULL OR LOWER(@not_filter_type) NOT IN ('session','program','database','login','host')
+				THEN N'@filter_type and @not_filter_type must be session, program, database, login, or host.'
+			WHEN (LOWER(@filter_type) = 'session' AND @filter <> N'' AND TRY_CONVERT(int,@filter) IS NULL)
+				OR (LOWER(@not_filter_type) = 'session' AND @not_filter <> N'' AND TRY_CONVERT(int,@not_filter) IS NULL)
+				THEN N'A session filter must be a session ID.'
+		END,
+		@can_read_connections bit = 0,
+		@sql nvarchar(max),
+		@ctes nvarchar(max) = N'',
+		@collection_time datetime,
+		@blocking_counts nvarchar(max) = N'[]',
+		@eta_history nvarchar(max) = N'[]',
+		@order_by nvarchar(max),
+		@destination nvarchar(max)
+
 	IF @help = 1
 	BEGIN
-		SELECT p.parameter, p.data_type, p.default_value, p.description
-		FROM (VALUES
-			(1,N'@show_sleeping_spids',N'tinyint',N'1',N'0 = active requests only; 1 = also idle sessions with an open transaction; 2 = all user sessions.'),
-			(2,N'@get_transaction_info',N'bit',N'0',N'1 = fill tran_start_time and implicit_tran.'),
-			(3,N'@get_locks',N'bit',N'0',N'1 = fill locks with JSON grouped by database, object, and lock.'),
-			(4,N'@find_block_leaders',N'bit',N'0',N'1 = fill blocked_session_count with direct and indirect blocked sessions.'),
-			(5,N'@get_additional_info',N'bit',N'0',N'1 = fill additional_info with session settings as JSON.'),
-			(6,N'@get_eta',N'bit',N'1',N'1 = estimate percent_complete and eta_time from QueryInsights history (approximate). 0 = skip the lookup.'),
-			(7,N'@filter',N'sysname',N'''''',N'Show only rows matching this value. Session IDs are exact (0 or empty = all); other types accept % and _ wildcards, case-insensitive.'),
-			(8,N'@filter_type',N'varchar(10)',N'''session''',N'What @filter matches: session, program, database, login, or host.'),
-			(9,N'@not_filter',N'sysname',N'''''',N'Hide rows matching this value, with the same rules as @filter.'),
-			(10,N'@not_filter_type',N'varchar(10)',N'''session''',N'What @not_filter matches: session, program, database, login, or host.'),
-			(11,N'@show_own_spid',N'bit',N'0',N'1 = include the session running this procedure.'),
-			(12,N'@show_system_spids',N'bit',N'0',N'1 = include system sessions and the QueryInsights application.'),
-			(13,N'@get_full_inner_text',N'bit',N'0',N'1 = sql_text shows the whole batch or module instead of the current statement.'),
-			(14,N'@get_outer_command',N'bit',N'0',N'1 = fill sql_command: EXEC [schema].[name] when a procedure or other module is running, otherwise the whole batch. Fabric does not expose the parameter values a module was called with.'),
-			(15,N'@sort_order',N'varchar(500)',N'''''',N'Comma-separated output columns with optional ASC or DESC, for example ''[blocked_session_count] DESC, [start_time] ASC''. Empty = by start_time.'),
-			(16,N'@destination_table',N'varchar(4000)',N'''''',N'Insert the rows into this table (one-, two-, or three-part name) instead of returning them. Create the table with @return_schema.'),
-			(17,N'@return_schema',N'bit',N'0',N'1 = collect nothing; return a CREATE TABLE statement for @destination_table in @schema.'),
-			(18,N'@schema',N'varchar(max) OUTPUT',N'NULL',N'Receives the CREATE TABLE statement when @return_schema = 1.'),
-			(19,N'@help',N'bit',N'0',N'1 = show this help and the output columns, then stop.')
-		) p(ordinal,parameter,data_type,default_value,description)
-		ORDER BY p.ordinal
+		SELECT JSON_VALUE(p.[value],'$[0]') AS parameter, JSON_VALUE(p.[value],'$[1]') AS data_type,
+			JSON_VALUE(p.[value],'$[2]') AS default_value, JSON_VALUE(p.[value],'$[3]') AS description
+		FROM OPENJSON(N'[["@show_sleeping_spids","tinyint","1","0 = active requests; 1 = also idle sessions with an open transaction; 2 = all user sessions."],
+["@get_transaction_info","bit","0","1 = fill tran_start_time and implicit_tran."],
+["@get_locks","bit","0","1 = fill locks (JSON)."],
+["@find_block_leaders","bit","0","1 = fill blocked_session_count."],
+["@get_additional_info","bit","0","1 = fill additional_info (session settings, JSON)."],
+["@get_eta","bit","1","1 = approximate percent_complete and eta_time from QueryInsights history; 0 = skip."],
+["@filter","sysname","''''","Show only matching rows: a session ID (0 = all), or a name with % and _ wildcards, case-insensitive."],
+["@filter_type","varchar(10)","''session''","session, program, database, login, or host."],
+["@not_filter","sysname","''''","Hide matching rows; same rules as @filter."],
+["@not_filter_type","varchar(10)","''session''","session, program, database, login, or host."],
+["@show_own_spid","bit","0","1 = include this session."],
+["@show_system_spids","bit","0","1 = include system sessions and QueryInsights."],
+["@get_full_inner_text","bit","0","1 = sql_text is the whole batch or module."],
+["@get_outer_command","bit","0","1 = fill sql_command: EXEC [schema].[name] of the running module, or the ad hoc batch. Parameter values are not available on Fabric."],
+["@sort_order","varchar(500)","''''","Output columns with ASC or DESC, e.g. [dd hh:mm:ss.mss] DESC. Empty = by start_time."],
+["@destination_table","varchar(4000)","''''","Insert the rows into this table instead of returning them."],
+["@return_schema","bit","0","1 = return CREATE TABLE for @destination_table in @schema; collect nothing."],
+["@schema","varchar(max) OUTPUT","NULL","Receives the CREATE TABLE statement."],
+["@help","bit","0","1 = show this help."]]') p
+		ORDER BY CONVERT(int,p.[key])
 
-		SELECT c.column_name, c.description
-		FROM (VALUES
-			(1,N'dd hh:mm:ss.mss',N'Elapsed time of the active request, or idle time since the last request ended.'),
-			(2,N'session_id',N'Session ID.'),
-			(3,N'sql_text',N'Current statement of the active request, or the last batch of an idle session.'),
-			(4,N'login_name',N'Login of the session.'),
-			(5,N'wait_info',N'Current wait type and wait time in ms. EDC_EXEC = executing in the distributed engine.'),
-			(6,N'CPU',N'Always NULL: Fabric front-end CPU does not measure query cost.'),
-			(7,N'blocking_session_id',N'Session blocking this request.'),
-			(8,N'reads',N'Always NULL on Fabric.'),
-			(9,N'writes',N'Always NULL on Fabric.'),
-			(10,N'physical_reads',N'Always NULL on Fabric.'),
-			(11,N'status',N'Request status, or session status when idle.'),
-			(12,N'open_tran_count',N'Open transactions in the session.'),
-			(13,N'percent_complete',N'Approximate progress from QueryInsights history (estimate, not a measurement).'),
-			(14,N'eta_time',N'Approximate finish time. Earlier than collection_time = running longer than its last successful run.'),
-			(15,N'host_name',N'Client host name.'),
-			(16,N'database_name',N'Database of the request, or of the session when idle.'),
-			(17,N'program_name',N'Client application name.'),
-			(18,N'start_time',N'Request start time, or when the session became idle.'),
-			(19,N'login_time',N'Session login time.'),
-			(20,N'request_id',N'Request ID, NULL when idle.'),
-			(21,N'query_plan_hash',N'Query plan hash of the active request.'),
-			(22,N'query_hash',N'Query hash of the active request; matches QueryInsights.'),
-			(23,N'collection_time',N'When this snapshot was taken.'),
-			(24,N'tran_start_time',N'Begin time of the oldest visible transaction (@get_transaction_info = 1).'),
-			(25,N'locks',N'Locks as JSON (@get_locks = 1).'),
-			(26,N'implicit_tran',N'ON or OFF for implicit transactions (@get_transaction_info = 1).'),
-			(27,N'blocked_session_count',N'Sessions blocked directly or indirectly (@find_block_leaders = 1).'),
-			(28,N'additional_info',N'Session settings and command type as JSON (@get_additional_info = 1).'),
-			(29,N'label',N'Native query label (OPTION (LABEL = ...)).'),
-			(30,N'dist_statement_id',N'Distributed statement ID; matches QueryInsights.'),
-			(31,N'sql_command',N'EXEC [schema].[name] of the running module, or the whole ad hoc batch (@get_outer_command = 1).')
-		) c(ordinal,column_name,description)
-		ORDER BY c.ordinal
+		SELECT JSON_VALUE(c.[value],'$[0]') AS column_name, JSON_VALUE(c.[value],'$[1]') AS description
+		FROM OPENJSON(N'[["dd hh:mm:ss.mss","Elapsed time of the request, or idle time."],
+["session_id","Session ID."],
+["sql_text","Current statement, or the last batch of an idle session."],
+["login_name","Login."],
+["wait_info","Wait type:ms. EDC_EXEC = running in the distributed engine."],
+["CPU","Always NULL on Fabric."],
+["blocking_session_id","Blocking session."],
+["reads","Always NULL on Fabric."],
+["writes","Always NULL on Fabric."],
+["physical_reads","Always NULL on Fabric."],
+["status","Request status, or session status when idle."],
+["open_tran_count","Open transactions."],
+["percent_complete","Approximate, from QueryInsights history."],
+["eta_time","Approximate finish; before collection_time = slower than its last run."],
+["host_name","Client host."],
+["database_name","Database."],
+["program_name","Client application."],
+["start_time","Request start, or idle start."],
+["login_time","Login time."],
+["request_id","Request ID; NULL when idle."],
+["query_plan_hash","Plan hash."],
+["query_hash","Query hash; matches QueryInsights."],
+["collection_time","Snapshot time."],
+["tran_start_time","Oldest transaction start (@get_transaction_info)."],
+["locks","Locks JSON (@get_locks)."],
+["implicit_tran","ON/OFF (@get_transaction_info)."],
+["blocked_session_count","Blocked sessions (@find_block_leaders)."],
+["additional_info","Session settings JSON (@get_additional_info)."],
+["label","Query label."],
+["dist_statement_id","Distributed statement ID; matches QueryInsights."],
+["sql_command","Running module or ad hoc batch (@get_outer_command)."]]') c
+		ORDER BY CONVERT(int,c.[key])
 		RETURN
 	END
 
-	IF @show_sleeping_spids IS NULL OR @show_sleeping_spids NOT IN (0,1,2)
-		THROW 50000, '@show_sleeping_spids must be 0, 1, or 2.', 1;
-	IF @get_transaction_info IS NULL OR @get_locks IS NULL
-		OR @find_block_leaders IS NULL OR @get_additional_info IS NULL OR @get_eta IS NULL
-		OR @show_own_spid IS NULL OR @show_system_spids IS NULL OR @get_full_inner_text IS NULL
-		OR @get_outer_command IS NULL OR @return_schema IS NULL OR @help IS NULL
-		THROW 50000, 'Diagnostic flags cannot be NULL.', 1;
-	IF @filter IS NULL OR @not_filter IS NULL OR @sort_order IS NULL OR @destination_table IS NULL
-		THROW 50000, '@filter, @not_filter, @sort_order, and @destination_table cannot be NULL; use an empty string.', 1;
-	IF @filter_type IS NULL OR LOWER(@filter_type) NOT IN ('session','program','database','login','host')
-		OR @not_filter_type IS NULL OR LOWER(@not_filter_type) NOT IN ('session','program','database','login','host')
-		THROW 50000, '@filter_type and @not_filter_type must be session, program, database, login, or host.', 1;
-	IF (LOWER(@filter_type) = 'session' AND @filter <> N'' AND TRY_CONVERT(int,@filter) IS NULL)
-		OR (LOWER(@not_filter_type) = 'session' AND @not_filter <> N'' AND TRY_CONVERT(int,@not_filter) IS NULL)
-		THROW 50000, 'A session filter must be a session ID.', 1;
-
-	/* Output columns, in order. Used to validate @sort_order and to build the logging schema. */
-	DECLARE @columns nvarchar(max) = N'["dd hh:mm:ss.mss","session_id","sql_text","login_name","wait_info",
-		"CPU","blocking_session_id","reads","writes","physical_reads","status","open_tran_count",
-		"percent_complete","eta_time","host_name","database_name","program_name","start_time","login_time",
-		"request_id","query_plan_hash","query_hash","collection_time","tran_start_time","locks",
-		"implicit_tran","blocked_session_count","additional_info","label","dist_statement_id","sql_command"]'
+	IF @error IS NOT NULL
+		THROW 50000, @error, 1;
 
 	/* @sort_order: a comma-separated list of output columns, each optionally [bracketed] and
-	   followed by ASC or DESC. Only known columns are accepted, so the list cannot inject SQL. */
-	DECLARE @order_by nvarchar(max)
-	IF LTRIM(RTRIM(@sort_order)) <> ''
-	BEGIN
+	   followed by ASC or DESC. Only known columns are accepted, so the list cannot inject SQL.
+	   SQL Server rejects a column listed twice, so only missing tie-breakers are added. */
+	IF @sort_order <> ''
+		EXEC sys.sp_executesql N'
 		DECLARE @bad_sort_items int, @sort_items int, @distinct_sort_items int,
 			@sort_has_session bit, @sort_has_request bit
 		SELECT @order_by = STRING_AGG(CONVERT(nvarchar(max),
-				CASE WHEN c.[value] = N'dd hh:mm:ss.mss' THEN N'elapsed.time_ms' ELSE QUOTENAME(c.[value]) END
-				+ N' ' + d.direction), N',') WITHIN GROUP (ORDER BY CONVERT(int,j.[key])),
+				CASE WHEN c.[value] = N''dd hh:mm:ss.mss'' THEN N''elapsed.time_ms'' ELSE QUOTENAME(c.[value]) END
+				+ N'' '' + d.direction), N'','') WITHIN GROUP (ORDER BY CONVERT(int,j.[key])),
 			@bad_sort_items = SUM(CASE WHEN c.[value] IS NULL THEN 1 ELSE 0 END),
 			@sort_items = COUNT(*), @distinct_sort_items = COUNT(DISTINCT c.[value]),
-			@sort_has_session = MAX(CASE WHEN c.[value] = N'session_id' THEN 1 ELSE 0 END),
-			@sort_has_request = MAX(CASE WHEN c.[value] = N'request_id' THEN 1 ELSE 0 END)
-		FROM OPENJSON(N'["' + REPLACE(STRING_ESCAPE(CONVERT(nvarchar(500),@sort_order),'json'),N',',N'","') + N'"]') j
+			@sort_has_session = MAX(CASE WHEN c.[value] = N''session_id'' THEN 1 ELSE 0 END),
+			@sort_has_request = MAX(CASE WHEN c.[value] = N''request_id'' THEN 1 ELSE 0 END)
+		FROM OPENJSON(N''["'' + REPLACE(STRING_ESCAPE(CONVERT(nvarchar(500),@sort_order),''json''),N'','',N''","'') + N''"]'') j
 		CROSS APPLY (SELECT LTRIM(RTRIM(j.[value])) AS item) i
 		CROSS APPLY (SELECT
-			CASE WHEN UPPER(RIGHT(i.item,5)) = N' DESC' THEN N'DESC' ELSE N'ASC' END AS direction,
-			LTRIM(RTRIM(CASE WHEN UPPER(RIGHT(i.item,5)) = N' DESC' THEN LEFT(i.item,LEN(i.item) - 5)
-				WHEN UPPER(RIGHT(i.item,4)) = N' ASC' THEN LEFT(i.item,LEN(i.item) - 4)
+			CASE WHEN UPPER(RIGHT(i.item,5)) = N'' DESC'' THEN N''DESC'' ELSE N''ASC'' END AS direction,
+			LTRIM(RTRIM(CASE WHEN UPPER(RIGHT(i.item,5)) = N'' DESC'' THEN LEFT(i.item,LEN(i.item) - 5)
+				WHEN UPPER(RIGHT(i.item,4)) = N'' ASC'' THEN LEFT(i.item,LEN(i.item) - 4)
 				ELSE i.item END)) AS name) d
-		CROSS APPLY (SELECT CASE WHEN LEFT(d.name,1) = N'[' AND RIGHT(d.name,1) = N']'
+		CROSS APPLY (SELECT CASE WHEN LEFT(d.name,1) = N''['' AND RIGHT(d.name,1) = N'']''
 			THEN SUBSTRING(d.name,2,LEN(d.name) - 2) ELSE d.name END AS name) n
-		LEFT JOIN OPENJSON(@columns) c
+		LEFT JOIN OPENJSON(N''["dd hh:mm:ss.mss","session_id","sql_text","login_name","wait_info",
+			"CPU","blocking_session_id","reads","writes","physical_reads","status","open_tran_count",
+			"percent_complete","eta_time","host_name","database_name","program_name","start_time","login_time",
+			"request_id","query_plan_hash","query_hash","collection_time","tran_start_time","locks",
+			"implicit_tran","blocked_session_count","additional_info","label","dist_statement_id","sql_command"]'') c
 			ON c.[value] COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 = n.name COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8
 		IF @bad_sort_items > 0 OR @order_by IS NULL OR @distinct_sort_items <> @sort_items
-			THROW 50000, '@sort_order must list distinct output columns, each optionally followed by ASC or DESC, separated by commas.', 1;
-		--Stable ties: SQL Server rejects a column listed twice, so add only the keys not already given.
+			THROW 50000, ''@sort_order must list distinct output columns, each optionally followed by ASC or DESC, separated by commas.'', 1;
 		SET @order_by = @order_by
-			+ CASE WHEN @sort_has_session = 1 THEN N'' ELSE N',[session_id] ASC' END
-			+ CASE WHEN @sort_has_request = 1 THEN N'' ELSE N',[request_id] ASC' END
-	END
+			+ CASE WHEN @sort_has_session = 1 THEN N'''' ELSE N'',[session_id] ASC'' END
+			+ CASE WHEN @sort_has_request = 1 THEN N'''' ELSE N'',[request_id] ASC'' END',
+			N'@sort_order varchar(500), @order_by nvarchar(max) OUTPUT',
+			@sort_order = @sort_order, @order_by = @order_by OUTPUT
 
-	/* Logging target: rebuild the name from its parts so it cannot inject SQL. */
-	DECLARE @destination nvarchar(max)
-	IF LTRIM(RTRIM(@destination_table)) <> ''
-	BEGIN
-		IF PARSENAME(@destination_table,4) IS NOT NULL OR PARSENAME(@destination_table,1) IS NULL
-			THROW 50000, '@destination_table must be a one-, two-, or three-part table name.', 1;
-		SET @destination = COALESCE(QUOTENAME(PARSENAME(@destination_table,3)) + N'.',N'')
-			+ COALESCE(QUOTENAME(PARSENAME(@destination_table,2)),N'')
-			+ CASE WHEN PARSENAME(@destination_table,2) IS NOT NULL OR PARSENAME(@destination_table,3) IS NOT NULL THEN N'.' ELSE N'' END
-			+ QUOTENAME(PARSENAME(@destination_table,1))
-	END
-
-	/* @return_schema: describe a logging table using Fabric Warehouse types, and collect nothing. */
-	IF @return_schema = 1
-	BEGIN
-		SET @schema = 'CREATE TABLE ' + COALESCE(CONVERT(varchar(max),@destination),'<table_name>') + ' (
+	/* Logging: rebuild the table name from its parts so it cannot inject SQL, and describe the
+	   table with Fabric Warehouse types for @return_schema. */
+	IF @destination_table <> '' OR @return_schema = 1
+		EXEC sys.sp_executesql N'
+		IF @destination_table <> ''''
+		BEGIN
+			IF PARSENAME(@destination_table,4) IS NOT NULL OR PARSENAME(@destination_table,1) IS NULL
+				THROW 50000, ''@destination_table must be a one-, two-, or three-part table name.'', 1;
+			SET @destination = COALESCE(QUOTENAME(PARSENAME(@destination_table,3)) + N''.'',N'''')
+				+ COALESCE(QUOTENAME(PARSENAME(@destination_table,2)),N'''')
+				+ CASE WHEN PARSENAME(@destination_table,2) IS NOT NULL OR PARSENAME(@destination_table,3) IS NOT NULL THEN N''.'' ELSE N'''' END
+				+ QUOTENAME(PARSENAME(@destination_table,1))
+		END
+		IF @return_schema = 1
+			SET @schema = ''CREATE TABLE '' + COALESCE(CONVERT(varchar(max),@destination),''<table_name>'') + '' (
 	[dd hh:mm:ss.mss] varchar(30) NULL,
 	[session_id] smallint NULL,
 	[sql_text] varchar(max) NULL,
@@ -207,16 +216,14 @@ BEGIN
 	[label] varchar(4000) NULL,
 	[dist_statement_id] uniqueidentifier NULL,
 	[sql_command] varchar(max) NULL
-)'
-		RETURN
-	END
+)''',
+			N'@destination_table varchar(4000), @return_schema bit, @destination nvarchar(max) OUTPUT, @schema varchar(max) OUTPUT',
+			@destination_table = @destination_table, @return_schema = @return_schema,
+			@destination = @destination OUTPUT, @schema = @schema OUTPUT
 
-	DECLARE @can_read_connections bit = 0
-	DECLARE @sql nvarchar(max)
-	DECLARE @ctes nvarchar(max) = N''
-	DECLARE @collection_time datetime
-	DECLARE @blocking_counts nvarchar(max) = N'[]'
-	DECLARE @eta_history nvarchar(max) = N'[]'
+	--@return_schema collects nothing.
+	IF @return_schema = 1
+		RETURN
 
 	/* ETA estimate (approximate): the elapsed time of the most recent successful execution of the
 	   same query_hash in this warehouse's QueryInsights history. It is NOT a measure of completed
@@ -401,26 +408,6 @@ BEGIN
 			FROM OPENJSON(@blocking_counts) WITH (blocking_session_id int,blocked_session_count int)
 		)'
 
-	/* @filter / @not_filter: values are passed as parameters, never concatenated. Session IDs
-	   match exactly (0 = all, as in Adam's procedure); names use LIKE, case-insensitively. */
-	DECLARE @filter_sql nvarchar(max) = N''
-	DECLARE @filter_session int = CASE WHEN LOWER(@filter_type) = 'session' THEN TRY_CONVERT(int,NULLIF(@filter,N'')) END
-	DECLARE @not_filter_session int = CASE WHEN LOWER(@not_filter_type) = 'session' THEN TRY_CONVERT(int,NULLIF(@not_filter,N'')) END
-	IF @filter <> N'' AND COALESCE(@filter_session,-1) <> 0
-		SET @filter_sql = @filter_sql + N'
-		AND ' + CASE LOWER(@filter_type) WHEN 'session' THEN N's.session_id = @filter_session'
-			ELSE N'COALESCE(' + CASE LOWER(@filter_type) WHEN 'program' THEN N's.program_name'
-				WHEN 'database' THEN N'DB_NAME(COALESCE(r.database_id,s.database_id))'
-				WHEN 'login' THEN N's.login_name' ELSE N's.host_name' END
-				+ N',N'''') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 LIKE @filter COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END
-	IF @not_filter <> N'' AND COALESCE(@not_filter_session,-1) <> 0
-		SET @filter_sql = @filter_sql + N'
-		AND ' + CASE LOWER(@not_filter_type) WHEN 'session' THEN N's.session_id <> @not_filter_session'
-			ELSE N'COALESCE(' + CASE LOWER(@not_filter_type) WHEN 'program' THEN N's.program_name'
-				WHEN 'database' THEN N'DB_NAME(COALESCE(r.database_id,s.database_id))'
-				WHEN 'login' THEN N's.login_name' ELSE N's.host_name' END
-				+ N',N'''') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 NOT LIKE @not_filter COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END
-
 	--Start from nvarchar(max): concatenated literals alone are cut off at 4,000 characters.
 	SET @sql = CONVERT(nvarchar(max),N'') + N'
 	SELECT CASE WHEN elapsed.time_ms / 86400000 < 10 THEN ''0'' ELSE '''' END
@@ -527,15 +514,31 @@ BEGIN
 		' + CASE WHEN @show_system_spids = 1 THEN N'' ELSE N'AND s.is_user_process = 1
 		AND (s.program_name IS NULL OR s.program_name <> ''QueryInsights'')' END + N'
 		AND (r.session_id IS NOT NULL OR @show_sleeping_spids = 2
-			OR (@show_sleeping_spids = 1 AND s.open_transaction_count > 0))' + @filter_sql
+			OR (@show_sleeping_spids = 1 AND s.open_transaction_count > 0))'
+		/* @filter / @not_filter: values are passed as parameters, never concatenated. Session IDs
+		   match exactly (0 = all, as in Adam's procedure); names use LIKE, case-insensitively. */
+		+ CASE WHEN @filter = N'' OR (LOWER(@filter_type) = 'session' AND TRY_CONVERT(int,@filter) = 0) THEN N''
+			ELSE N'
+		AND ' + CASE LOWER(@filter_type) WHEN 'session' THEN N's.session_id = TRY_CONVERT(int,@filter)'
+				ELSE N'COALESCE(' + CASE LOWER(@filter_type) WHEN 'program' THEN N's.program_name'
+					WHEN 'database' THEN N'DB_NAME(COALESCE(r.database_id,s.database_id))'
+					WHEN 'login' THEN N's.login_name' ELSE N's.host_name' END
+					+ N',N'''') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 LIKE @filter COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END END
+		+ CASE WHEN @not_filter = N'' OR (LOWER(@not_filter_type) = 'session' AND TRY_CONVERT(int,@not_filter) = 0) THEN N''
+			ELSE N'
+		AND ' + CASE LOWER(@not_filter_type) WHEN 'session' THEN N's.session_id <> TRY_CONVERT(int,@not_filter)'
+				ELSE N'COALESCE(' + CASE LOWER(@not_filter_type) WHEN 'program' THEN N's.program_name'
+					WHEN 'database' THEN N'DB_NAME(COALESCE(r.database_id,s.database_id))'
+					WHEN 'login' THEN N's.login_name' ELSE N's.host_name' END
+					+ N',N'''') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 NOT LIKE @not_filter COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END END
 
-	IF @destination IS NULL
-		SET @sql = @sql + N'
+	/* Fabric cannot INSERT ... EXEC or insert DMV rows into a user table directly, but it can
+	   insert rows parsed from a JSON variable in the same batch. Binary hashes travel as 0x... strings. */
+	SET @sql = CASE WHEN @destination IS NULL THEN N'' ELSE N'DECLARE @rows_json nvarchar(max);' END
+		+ CASE WHEN @ctes = N'' THEN N'' ELSE N';WITH ' + @ctes END
+		+ CASE WHEN @destination IS NULL THEN @sql + N'
 	ORDER BY ' + COALESCE(@order_by,N'COALESCE(r.start_time,s.last_request_end_time,s.login_time),s.session_id,r.request_id')
-	ELSE
-		/* Fabric cannot INSERT ... EXEC or insert DMV rows into a user table directly, but it can
-		   insert rows parsed from a JSON variable. Binary hashes travel as 0x... strings. */
-		SET @sql = N'
+		ELSE N'
 	SELECT @rows_json = N''['' + STRING_AGG(CONVERT(nvarchar(max),JSON_OBJECT(
 		''dd hh:mm:ss.mss'':x.[dd hh:mm:ss.mss],''session_id'':x.session_id,''sql_text'':x.sql_text,
 		''login_name'':x.login_name,''wait_info'':x.wait_info,''CPU'':x.CPU,
@@ -550,42 +553,35 @@ BEGIN
 		''blocked_session_count'':x.blocked_session_count,''additional_info'':x.additional_info,
 		''label'':x.label,''dist_statement_id'':x.dist_statement_id,''sql_command'':x.sql_command)),N'','') + N'']''
 	FROM (' + @sql + N'
-	) x'
-	SET @sql = CASE WHEN @ctes = N'' THEN N'' ELSE N';WITH ' + @ctes END + @sql
-
-	DECLARE @rows_json nvarchar(max)
-	SET @collection_time = GETDATE()
-	EXEC sys.sp_executesql @sql,
-		N'@show_sleeping_spids tinyint, @collection_time datetime, @blocking_counts nvarchar(max), @eta_history nvarchar(max),
-		@filter nvarchar(128), @not_filter nvarchar(128), @filter_session int, @not_filter_session int, @rows_json nvarchar(max) OUTPUT',
-		@show_sleeping_spids = @show_sleeping_spids, @collection_time = @collection_time,
-		@blocking_counts = @blocking_counts, @eta_history = @eta_history,
-		@filter = @filter, @not_filter = @not_filter, @filter_session = @filter_session,
-		@not_filter_session = @not_filter_session, @rows_json = @rows_json OUTPUT
-
-	IF @destination IS NOT NULL AND @rows_json IS NOT NULL
-	BEGIN
-		SET @sql = N'INSERT INTO ' + @destination + N' ([dd hh:mm:ss.mss],[session_id],[sql_text],[login_name],
+	) x;
+	IF @rows_json IS NOT NULL
+		INSERT INTO ' + @destination + N' ([dd hh:mm:ss.mss],[session_id],[sql_text],[login_name],
 		[wait_info],[CPU],[blocking_session_id],[reads],[writes],[physical_reads],[status],[open_tran_count],
 		[percent_complete],[eta_time],[host_name],[database_name],[program_name],[start_time],[login_time],
 		[request_id],[query_plan_hash],[query_hash],[collection_time],[tran_start_time],[locks],[implicit_tran],
 		[blocked_session_count],[additional_info],[label],[dist_statement_id],[sql_command])
-	SELECT j.[dd hh:mm:ss.mss],j.session_id,j.sql_text,j.login_name,j.wait_info,j.CPU,j.blocking_session_id,
-		j.reads,j.writes,j.physical_reads,j.status,j.open_tran_count,j.percent_complete,j.eta_time,j.host_name,
-		j.database_name,j.program_name,j.start_time,j.login_time,j.request_id,
-		CONVERT(varbinary(8),j.query_plan_hash,1),CONVERT(varbinary(8),j.query_hash,1),j.collection_time,
-		j.tran_start_time,j.locks,j.implicit_tran,j.blocked_session_count,j.additional_info,j.label,
-		j.dist_statement_id,j.sql_command
-	FROM OPENJSON(@rows_json) WITH ([dd hh:mm:ss.mss] varchar(30),session_id smallint,sql_text nvarchar(max),
-		login_name nvarchar(128),wait_info nvarchar(100),CPU bigint,blocking_session_id smallint,reads bigint,
-		writes bigint,physical_reads bigint,status nvarchar(30),open_tran_count int,percent_complete real,
-		eta_time datetime2(3),host_name nvarchar(128),database_name nvarchar(128),program_name nvarchar(128),
-		start_time datetime2(3),login_time datetime2(3),request_id int,query_plan_hash varchar(18),
-		query_hash varchar(18),collection_time datetime2(3),tran_start_time datetime2(3),locks nvarchar(max),
-		implicit_tran varchar(3),blocked_session_count int,additional_info nvarchar(max),label nvarchar(4000),
-		dist_statement_id uniqueidentifier,sql_command nvarchar(max)) j'
-		EXEC sys.sp_executesql @sql, N'@rows_json nvarchar(max)', @rows_json = @rows_json
-	END
+		SELECT j.[dd hh:mm:ss.mss],j.session_id,j.sql_text,j.login_name,j.wait_info,j.CPU,j.blocking_session_id,
+			j.reads,j.writes,j.physical_reads,j.status,j.open_tran_count,j.percent_complete,j.eta_time,j.host_name,
+			j.database_name,j.program_name,j.start_time,j.login_time,j.request_id,
+			CONVERT(varbinary(8),j.query_plan_hash,1),CONVERT(varbinary(8),j.query_hash,1),j.collection_time,
+			j.tran_start_time,j.locks,j.implicit_tran,j.blocked_session_count,j.additional_info,j.label,
+			j.dist_statement_id,j.sql_command
+		FROM OPENJSON(@rows_json) WITH ([dd hh:mm:ss.mss] varchar(30),session_id smallint,sql_text nvarchar(max),
+			login_name nvarchar(128),wait_info nvarchar(100),CPU bigint,blocking_session_id smallint,reads bigint,
+			writes bigint,physical_reads bigint,status nvarchar(30),open_tran_count int,percent_complete real,
+			eta_time datetime2(3),host_name nvarchar(128),database_name nvarchar(128),program_name nvarchar(128),
+			start_time datetime2(3),login_time datetime2(3),request_id int,query_plan_hash varchar(18),
+			query_hash varchar(18),collection_time datetime2(3),tran_start_time datetime2(3),locks nvarchar(max),
+			implicit_tran varchar(3),blocked_session_count int,additional_info nvarchar(max),label nvarchar(4000),
+			dist_statement_id uniqueidentifier,sql_command nvarchar(max)) j' END
+
+	SET @collection_time = GETDATE()
+	EXEC sys.sp_executesql @sql,
+		N'@show_sleeping_spids tinyint, @collection_time datetime, @blocking_counts nvarchar(max), @eta_history nvarchar(max),
+		@filter nvarchar(128), @not_filter nvarchar(128)',
+		@show_sleeping_spids = @show_sleeping_spids, @collection_time = @collection_time,
+		@blocking_counts = @blocking_counts, @eta_history = @eta_history,
+		@filter = @filter, @not_filter = @not_filter
 END
 GO
 
