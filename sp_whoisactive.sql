@@ -14,6 +14,12 @@ This is based on the SqlDbEngine sp_WhoIsActive
 (C) 2007-2018, Adam Machanic
 http://whoisactive.com
 
+Why the dynamic SQL: Fabric compiles every statement in a procedure on each call, even
+statements that don't run, but not text inside a string. So optional work runs through
+sp_executesql only when asked for. A nested scope also lets TRY/CATCH catch errors (missing
+permission, unavailable QueryInsights) that plain SQL would let escape, and drops its temp
+tables when it ends.
+
 *********************************************************************************************/
 CREATE OR ALTER PROCEDURE [dbo].[sp_whoisactive]
 	@show_sleeping_spids tinyint = 1,
@@ -238,15 +244,15 @@ BEGIN
 	BEGIN
 		BEGIN TRY
 			DECLARE @active_hashes nvarchar(max)
-			SELECT @active_hashes = N'[' + STRING_AGG(CONVERT(nvarchar(max),
-				N'"' + CONVERT(nvarchar(18),r.query_hash,1) + N'"'),N',') + N']'
+			SELECT @active_hashes = JSON_ARRAYAGG(CONVERT(nvarchar(18),r.query_hash,1))
 			FROM sys.dm_exec_requests r
 			WHERE r.session_id <> @@SPID AND r.query_hash IS NOT NULL AND r.database_id = DB_ID()
 
+			--Dynamic (see header): as plain SQL this made every call ~10 ms slower, and a QueryInsights
+			--error would escape TRY/CATCH instead of leaving the ETA NULL.
 			IF @active_hashes IS NOT NULL
 				EXEC sys.sp_executesql N'
-				SELECT @eta_history = N''['' + COALESCE(STRING_AGG(CONVERT(nvarchar(max),
-					JSON_OBJECT(''query_hash'':h.query_hash,''time_ms'':h.total_elapsed_time_ms)),N'',''),N'''') + N'']''
+				SELECT @eta_history = JSON_ARRAYAGG(JSON_OBJECT(''query_hash'':h.query_hash,''time_ms'':h.total_elapsed_time_ms))
 				FROM (
 					SELECT h0.query_hash, h0.total_elapsed_time_ms,
 						ROW_NUMBER() OVER (PARTITION BY h0.query_hash ORDER BY h0.start_time DESC) AS recency
@@ -309,9 +315,8 @@ BEGIN
 			TRUNCATE TABLE #WhoIsActive_BlockingFrontier
 			INSERT INTO #WhoIsActive_BlockingFrontier SELECT * FROM #WhoIsActive_BlockingNext
 		END
-		SELECT @blocking_counts = N''['' + COALESCE(STRING_AGG(CONVERT(nvarchar(max),
-			JSON_OBJECT(''blocking_session_id'':n.blocking_session_id,
-				''blocked_session_count'':n.blocked_session_count)),N'',''),N'''') + N'']''
+		SELECT @blocking_counts = COALESCE(JSON_ARRAYAGG(JSON_OBJECT(''blocking_session_id'':n.blocking_session_id,
+			''blocked_session_count'':n.blocked_session_count)),N''[]'')
 		FROM (
 			SELECT blocking_session_id,COUNT(*) AS blocked_session_count
 			FROM #WhoIsActive_BlockingPairs GROUP BY blocking_session_id
@@ -322,7 +327,8 @@ BEGIN
 	IF @show_sleeping_spids > 0
 	BEGIN
 		BEGIN TRY
-			--Connection metadata requires higher permissions than basic session monitoring.
+			--Connection metadata requires higher permissions than basic session monitoring;
+			--dynamic so a permission error is caught.
 			EXEC sys.sp_executesql
 				N'SELECT @allowed = 1 FROM sys.dm_exec_connections WHERE session_id = @@SPID',
 				N'@allowed bit OUTPUT', @allowed = @can_read_connections OUTPUT
@@ -365,38 +371,27 @@ BEGIN
 		),
 		resource_locks AS (
 			SELECT g.session_id,g.database_id,g.is_database_lock,g.object_id,
-				N''['' + STRING_AGG(CONVERT(nvarchar(max),CONCAT(
-					N''{"resource_type":"'',STRING_ESCAPE(g.resource_type,''json''),
-					N''","resource_id":'',CASE WHEN g.resource_id IS NULL THEN N''null''
-						ELSE N''"'' + CONVERT(nvarchar(30),g.resource_id) + N''"'' END,
-					N'',"resource_description":'',CASE WHEN g.resource_description IS NULL THEN N''null''
-						ELSE N''"'' + STRING_ESCAPE(g.resource_description,''json'') + N''"'' END,
-					N'',"request_mode":"'',STRING_ESCAPE(g.request_mode,''json''),
-					N''","request_status":"'',STRING_ESCAPE(g.request_status,''json''),
-					N''","request_count":'',CONVERT(nvarchar(30),g.request_count),N''}''))
-					COLLATE DATABASE_DEFAULT,N'','') + N'']'' AS locks
+				JSON_ARRAYAGG(JSON_OBJECT(''resource_type'':g.resource_type,
+					''resource_id'':CONVERT(nvarchar(30),g.resource_id),
+					''resource_description'':g.resource_description,
+					''request_mode'':g.request_mode,''request_status'':g.request_status,
+					''request_count'':g.request_count)) AS locks
 			FROM lock_groups g
 			GROUP BY g.session_id,g.database_id,g.is_database_lock,g.object_id
 		),
 		database_locks AS (
 			SELECT r.session_id,r.database_id,
 				COALESCE(MAX(CASE WHEN r.is_database_lock = 1 THEN r.locks END),N''[]'') AS locks,
-				COALESCE(N''['' + STRING_AGG(CASE WHEN r.is_database_lock = 0
-					THEN CONVERT(nvarchar(max),N''{"object_id":''
-						+ COALESCE(CONVERT(nvarchar(30),r.object_id),N''null'')
-						+ N'',"locks":'' + r.locks + N''}'') COLLATE DATABASE_DEFAULT END,N'','')
-					+ N'']'',N''[]'') AS objects
+				COALESCE(JSON_ARRAYAGG(JSON_QUERY(CASE WHEN r.is_database_lock = 0
+					THEN JSON_OBJECT(''object_id'':r.object_id,''locks'':JSON_QUERY(r.locks)) END)),N''[]'') AS objects
 			FROM resource_locks r
 			GROUP BY r.session_id,r.database_id
 		),
 		lock_info AS (
 			SELECT d.session_id,
-				N''{"databases":['' + STRING_AGG(CONVERT(nvarchar(max),CONCAT(
-					N''{"database_id":'',COALESCE(CONVERT(nvarchar(12),d.database_id),N''null''),
-					N'',"database_name":'',CASE WHEN DB_NAME(d.database_id) IS NULL THEN N''null''
-						ELSE N''"'' + STRING_ESCAPE(DB_NAME(d.database_id),''json'') + N''"'' END,
-					N'',"locks":'',d.locks,N'',"objects":'',d.objects,N''}''))
-					COLLATE DATABASE_DEFAULT,N'','') + N'']}'' AS locks
+				JSON_OBJECT(''databases'':JSON_ARRAYAGG(JSON_OBJECT(''database_id'':d.database_id,
+					''database_name'':DB_NAME(d.database_id),
+					''locks'':JSON_QUERY(d.locks),''objects'':JSON_QUERY(d.objects)))) AS locks
 			FROM database_locks d
 			GROUP BY d.session_id
 		)'
@@ -539,7 +534,7 @@ BEGIN
 		+ CASE WHEN @destination IS NULL THEN @sql + N'
 	ORDER BY ' + COALESCE(@order_by,N'COALESCE(r.start_time,s.last_request_end_time,s.login_time),s.session_id,r.request_id')
 		ELSE N'
-	SELECT @rows_json = N''['' + STRING_AGG(CONVERT(nvarchar(max),JSON_OBJECT(
+	SELECT @rows_json = JSON_ARRAYAGG(JSON_OBJECT(
 		''dd hh:mm:ss.mss'':x.[dd hh:mm:ss.mss],''session_id'':x.session_id,''sql_text'':x.sql_text,
 		''login_name'':x.login_name,''wait_info'':x.wait_info,''CPU'':x.CPU,
 		''blocking_session_id'':x.blocking_session_id,''reads'':x.reads,''writes'':x.writes,
@@ -551,7 +546,7 @@ BEGIN
 		''query_hash'':CONVERT(varchar(18),x.query_hash,1),''collection_time'':x.collection_time,
 		''tran_start_time'':x.tran_start_time,''locks'':JSON_QUERY(x.locks),''implicit_tran'':x.implicit_tran,
 		''blocked_session_count'':x.blocked_session_count,''additional_info'':JSON_QUERY(x.additional_info),
-		''label'':x.label,''dist_statement_id'':x.dist_statement_id,''sql_command'':x.sql_command)),N'','') + N'']''
+		''label'':x.label,''dist_statement_id'':x.dist_statement_id,''sql_command'':x.sql_command))
 	FROM (' + @sql + N'
 	) x;
 	IF @rows_json IS NOT NULL
