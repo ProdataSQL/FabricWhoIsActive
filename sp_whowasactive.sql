@@ -221,14 +221,14 @@ BEGIN
 	[row_count] bigint NULL,
 	[result_cache_hit] int NULL,
 	[is_distributed] int NULL,
-	[label] varchar(4000) NULL,
+	[label] varchar(8000) NULL,
 	[query_hash] varchar(100) NULL,
 	[dist_statement_id] uniqueidentifier NULL,
 	[root_batch_id] uniqueidentifier NULL,
 	[sql_command] varchar(max) NULL,
 	[session_start_time] datetime2(6) NULL,
 	[additional_info] varchar(max) NULL,
-	[blocking_session_ids] varchar(4000) NULL,
+	[blocking_session_ids] varchar(max) NULL,
 	[wait_info] varchar(100) NULL,
 	[blocked_session_count] int NULL,
 	[logged_snapshots] int NULL,
@@ -306,7 +306,7 @@ BEGIN
 	/* Not blocked is 0 in logs from sp_whoisactive 2.1 and NULL from 2.2; <> 0 drops both and
 	   keeps the negative codes (-2 orphaned DTC, -3 deferred recovery, -4 latch owner unknown). */
 	LEFT JOIN (
-		SELECT b.dist_statement_id, STRING_AGG(CONVERT(varchar(12),b.blocking_session_id),'','')
+		SELECT b.dist_statement_id, STRING_AGG(CONVERT(varchar(max),b.blocking_session_id),'','')
 			WITHIN GROUP (ORDER BY b.blocking_session_id) AS blocking_session_ids
 		FROM (SELECT DISTINCT dist_statement_id, blocking_session_id FROM ' + @log + N'
 			WHERE dist_statement_id IS NOT NULL AND blocking_session_id <> 0
@@ -327,8 +327,16 @@ BEGIN
 			''SELECT WITHOUT QUERY'',''PRINT'',''GOTO'',''RETURN NONE'') OR h.total_elapsed_time_ms >= 1000)' END
 		+ CASE WHEN @show_system_spids = 1 THEN N'' ELSE N'
 		AND COALESCE(h.program_name,'''') <> ''QueryInsights''
-		AND LTRIM(COALESCE(h.command,''''),CHAR(9) + CHAR(10) + CHAR(13) + '' '') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8
-			NOT LIKE ''EXEC sp[_]set[_]session[_]context%'' COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END
+		AND NOT EXISTS (
+			SELECT 1
+			FROM (SELECT LTRIM(TRANSLATE(COALESCE(h.command,''''),CHAR(9) + CHAR(10) + CHAR(13),''   '')) AS command_text) hk
+			CROSS APPLY (SELECT CHARINDEX('' '',hk.command_text + '' '') AS keyword_end) kw
+			CROSS APPLY (SELECT LTRIM(SUBSTRING(hk.command_text,kw.keyword_end + 1,2147483647)) AS call_text) pc
+			CROSS APPLY (SELECT LEFT(pc.call_text,PATINDEX(''%[- ;(/]%'',pc.call_text + '' '') - 1) AS procedure_name) pn
+			WHERE LEFT(hk.command_text,kw.keyword_end - 1) COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 IN (''EXEC'',''EXECUTE'')
+				AND PARSENAME(pn.procedure_name,1) COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 = ''sp_set_session_context''
+				AND COALESCE(PARSENAME(pn.procedure_name,2),N''sys'') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 = N''sys''
+				AND PARSENAME(pn.procedure_name,3) IS NULL AND PARSENAME(pn.procedure_name,4) IS NULL)' END
 		/* @filter / @not_filter: values are passed as parameters, never concatenated. */
 		+ CASE WHEN @filter = N'' OR (LOWER(@filter_type) = 'session' AND TRY_CONVERT(int,@filter) = 0) THEN N''
 			ELSE N'
@@ -416,7 +424,7 @@ BEGIN
 			''concat_null_yields_null'':ss.concat_null_yields_null,''transaction_isolation_level'':ss.transaction_isolation_level,
 			''lock_timeout'':ss.lock_timeout,''deadlock_priority'':ss.deadlock_priority) END'
 			ELSE N'CAST(NULL AS varchar(max))' END + N' AS additional_info
-		, ' + CASE WHEN @log IS NOT NULL THEN N'lb.blocking_session_ids' ELSE N'CAST(NULL AS varchar(4000))' END + N' AS blocking_session_ids
+		, ' + CASE WHEN @log IS NOT NULL THEN N'lb.blocking_session_ids' ELSE N'CAST(NULL AS varchar(max))' END + N' AS blocking_session_ids
 		, ' + CASE WHEN @log IS NOT NULL THEN N'la.wait_info' ELSE N'CAST(NULL AS varchar(100))' END + N' AS wait_info
 		, ' + CASE WHEN @log IS NOT NULL THEN N'la.blocked_session_count' ELSE N'CAST(NULL AS int)' END + N' AS blocked_session_count
 		, ' + CASE WHEN @log IS NOT NULL THEN N'la.logged_snapshots' ELSE N'CAST(NULL AS int)' END + N' AS logged_snapshots

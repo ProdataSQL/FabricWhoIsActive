@@ -359,7 +359,10 @@ try {
             $roundTrip = Invoke-Query $monitor "SELECT program_name FROM dbo.$logName WHERE session_id = $unicodeId"
             Assert-Condition ($roundTrip.Rows.Count -eq 1 -and $roundTrip.Rows[0].program_name -ceq $unicodeName) 'A 128-character Unicode program name must log and read back exactly.'
         }
-        finally { $unicodeConnection.Dispose() }
+        finally {
+            try { $unicodeConnection.Dispose() }
+            catch { $cleanupFailures.Add("Unicode connection disposal failed: $_") }
+        }
     }
     finally {
         try { Invoke-Statement $monitor "DROP TABLE IF EXISTS dbo.$logName" }
@@ -768,7 +771,8 @@ finally {
         if ($job -and $job.State -notin @('Completed','Failed','Stopped')) {
             try { $waitCommand.Cancel() }
             catch { $cleanupFailures.Add("Waiter cancellation failed: $_") }
-            $null = Wait-Job -Job $job -Timeout 100
+            try { $null = Wait-Job -Job $job -Timeout 100 }
+            catch { $cleanupFailures.Add("Waiter job cleanup failed: $_") }
         }
         $waiterBusy = $job -and $job.State -notin @('Completed','Failed','Stopped')
         for ($index = $connections.Count - 1; $index -ge 1; $index--) {
@@ -781,15 +785,22 @@ finally {
             catch { $cleanupFailures.Add("Actor disconnect failed: $_") }
         }
         if ($waiterBusy) {
-            $null = Wait-Job -Job $job -Timeout 10
+            try { $null = Wait-Job -Job $job -Timeout 10 }
+            catch { $cleanupFailures.Add("Waiter job cleanup failed: $_") }
             $waiterBusy = $job.State -notin @('Completed','Failed','Stopped')
         }
         if ($waiterBusy) {
             $cleanupFailures.Add("Waiter did not stop; possible orphaned fixture $fixture.")
         }
         else {
-            if ($job) { Remove-Job -Job $job -Force }
-            if ($waitCommand) { $waitCommand.Dispose() }
+            if ($job) {
+                try { Remove-Job -Job $job -Force }
+                catch { $cleanupFailures.Add("Waiter job cleanup failed: $_") }
+            }
+            if ($waitCommand) {
+                try { $waitCommand.Dispose() }
+                catch { $cleanupFailures.Add("Waiter command disposal failed: $_") }
+            }
         }
         if ($fixtureCreated) {
             try {

@@ -540,6 +540,19 @@ The log only catches statements that were running when a snapshot was taken, so
 statements shorter than the logging interval can still be missing until QueryInsights
 has them.
 
+History destination tables created by `sp_whowasactive @return_schema` now use
+`varchar(max)` for `blocking_session_ids` and `varchar(8000)` for `label`, so large
+blocker lists and long QueryInsights labels can be saved intact. Widen these columns
+in existing history destination tables before logging such values:
+
+```sql
+ALTER TABLE dbo.whowasactive_log ALTER COLUMN blocking_session_ids varchar(max) NULL;
+ALTER TABLE dbo.whowasactive_log ALTER COLUMN label varchar(8000) NULL;
+```
+
+Replace `dbo.whowasactive_log` with your history destination table, not the
+`sp_whoisactive` snapshot table passed as `@whoisactive_log`.
+
 ```sql
 -- Everything over a minute in the last day, including what history doesn't have yet.
 EXEC dbo.sp_whowasactive @minutes = 1440, @min_duration_ms = 60000,
