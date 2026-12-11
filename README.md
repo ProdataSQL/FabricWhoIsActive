@@ -51,9 +51,10 @@ See [V2 changes](V2-changes.md) for the column changes, fixes, and how the ETA i
 code that reads these values:
 
 - `sp_whoisactive`: `blocking_session_id` is `NULL`, not `0`, when a request isn't
-  blocked, as in Adam's sp_WhoIsActive. Code that tests `blocking_session_id = 0` or
-  `<> 0` must handle `NULL`; `blocking_session_id > 0` and `<> 0` in a `WHERE` clause
-  work for both. Log tables can hold both values; see
+  blocked, as in Adam's sp_WhoIsActive. Code that uses `blocking_session_id = 0` to
+  mean "not blocked" must use `IS NULL` instead, or `COALESCE(blocking_session_id, 0) = 0`
+  for logs that hold both. `blocking_session_id > 0` and `<> 0` still find blocked
+  requests. Log tables can hold both values; see
   [Logging snapshots to a table](#logging-snapshots-to-a-table-21).
 - `sp_whowasactive`: `blocking_session_ids` from `@whoisactive_log` now includes
   negative blocking codes (`-2` orphaned distributed transaction, `-3` deferred
