@@ -45,6 +45,31 @@ and `dist_statement_id` are included.
 
 See [V2 changes](V2-changes.md) for the column changes, fixes, and how the ETA is kept safe.
 
+## What's new in 2.2
+
+2.2 changes some output to match Adam's procedure or to remove surprises. Check any
+code that reads these values:
+
+- `sp_whoisactive`: `blocking_session_id` is `NULL`, not `0`, when a request isn't
+  blocked, as in Adam's sp_WhoIsActive. Code that uses `blocking_session_id = 0` to
+  mean "not blocked" must use `IS NULL` instead, or `COALESCE(blocking_session_id, 0) = 0`
+  for logs that hold both. `blocking_session_id > 0` and `<> 0` still find blocked
+  requests. Log tables can hold both values; see
+  [Logging snapshots to a table](#logging-snapshots-to-a-table-21).
+- `sp_whowasactive`: `blocking_session_ids` from `@whoisactive_log` now includes
+  negative blocking codes (`-2` orphaned distributed transaction, `-3` deferred
+  recovery transaction, `-4` latch owner unknown) instead of hiding them. A row
+  logged as not blocked, `0` or `NULL`, still adds nothing.
+- `sp_whowasactive @group_by_query = 1` leaves out statements without a `query_hash`.
+  They used to be added up in one row of unrelated statements. QueryInsights rarely
+  leaves `query_hash` empty: a test warehouse had none in 438,000 statements over
+  30 days. The ungrouped result still lists them.
+- `sp_whowasactive` hides client `sp_set_session_context` calls whatever the case of
+  `EXEC` and after leading spaces, tabs and line breaks, so `exec sp_set_session_context ...`
+  is hidden like `EXEC sp_set_session_context ...`. `@show_system_spids = 1` still shows them.
+
+Columns and parameters are unchanged.
+
 ## What's new in 2.1
 
 2.1 adds parameters familiar from Adam's sp_WhoIsActive, adapted for Fabric:
@@ -211,10 +236,14 @@ SELECT collection_time, session_id, [dd hh:mm:ss.mss], blocking_session_id,
     login_name, program_name, sql_command, sql_text
 FROM dbo.whoisactive_log
 WHERE collection_time > DATEADD(day, -1, GETDATE())
-    AND (blocking_session_id > 0 OR [dd hh:mm:ss.mss] >= '00 00:10:00.000')
+    AND (blocking_session_id <> 0 OR [dd hh:mm:ss.mss] >= '00 00:10:00.000')
     AND request_id IS NOT NULL
 ORDER BY collection_time, session_id;
 ```
+
+Rows logged before 2.2 have `blocking_session_id = 0` for a request that wasn't
+blocked; from 2.2 it is `NULL`. `blocking_session_id <> 0` finds blocked rows in both,
+including the negative blocking codes, and `sp_whowasactive` reads both the same way.
 
 ### Performance
 
@@ -450,7 +479,8 @@ Irish summer time is 01:15 UTC.
   `SET` and `PRINT`. Each line of a procedure is its own row in history, so a loop
   would otherwise fill the result. `@show_procedural = 1` shows them.
 - QueryInsights' own queries and the `sp_set_session_context` calls Fabric clients
-  make when they connect. `@show_system_spids = 1` shows them.
+  make when they connect, whatever the case of `EXEC` and any leading whitespace.
+  `@show_system_spids = 1` shows them.
 
 **Parameters:**
 
@@ -464,7 +494,7 @@ Irish summer time is 01:15 UTC.
 | `@min_duration_ms` | `0` | Hide shorter statements |
 | `@status` | `''` | `Succeeded`, `Failed`, `Canceled`, or `Logged` (see below) |
 | `@show_system_spids`, `@show_procedural` | `0` | See above |
-| `@group_by_query` | `0` | One row per `query_hash`: runs, failed and canceled runs, average, minimum, maximum and total duration, total CPU, data scanned, and the latest run's details |
+| `@group_by_query` | `0` | One row per `query_hash`: runs, failed and canceled runs, average, minimum, maximum and total duration, total CPU, data scanned, and the latest run's details. Statements without a `query_hash` are left out |
 | `@get_resource_info` | `1` | CPU, data scanned, `row_count` and `result_cache_hit`; `0` returns them as `NULL`, also in the grouped totals |
 | `@get_outer_command` | `0` | `sql_command` shows the procedure call that ran the statement, with its parameter values |
 | `@get_session_info` | `0` | Session start time and settings. QueryInsights records a session only after it disconnects, so both `session_start_time` and `additional_info` are `NULL` for sessions still connected. |
@@ -494,6 +524,9 @@ every minute from a pipeline or notebook, pass the log table as `@whoisactive_lo
 
 - Rows are matched on `dist_statement_id` and gain `blocking_session_ids`,
   `wait_info`, `blocked_session_count` and the number of `logged_snapshots`.
+  `blocking_session_ids` lists every blocker the log saw, including negative blocking
+  codes such as `-4` (latch owner unknown); snapshots taken while the statement wasn't
+  blocked add nothing.
 - Statements the log saw that history doesn't have yet (still running, or finished
   but not ingested) are added with `status = 'Logged'`. Their duration runs from the
   request's start to the last snapshot, `end_time` is `NULL`, and the history-only
@@ -557,7 +590,7 @@ EXEC dbo.sp_whoisactive @show_sleeping_spids = 2;
 
 > - `status = running` with `wait_info` starting `EDC_EXEC` means the query is
 >   executing in the distributed engine. This is normal for long queries.
-> - `blocking_session_id` set, or `LCK_*` waits, means the request is blocked. Report
+> - `blocking_session_id` set (it is NULL when not blocked), or `LCK_*` waits, means the request is blocked. Report
 >   the blocker's `session_id`, `login_name`, `sql_text` and `open_tran_count`. A
 >   sleeping blocker with an open transaction is a common cause.
 > - `eta_time` earlier than `collection_time` means the request has already run longer
