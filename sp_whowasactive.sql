@@ -1,4 +1,4 @@
-/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.1.0 (2026-12-11) ******/
+/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.1.1 (2026-12-11) ******/
 SET ANSI_NULLS ON
 GO
 
@@ -7,7 +7,7 @@ GO
 /*********************************************************************************************
 Fabric sp_whowasactive by Bob Duffy. bob@prodata.ie
 
-Version: 2.1.0 (2026-12-11)
+Version: 2.1.1 (2026-12-11)
 Releases and upgrade notes: https://github.com/ProdataSQL/FabricWhoIsActive/releases
 
 Companion to sp_whoisactive: shows statements that have finished, from this warehouse's
@@ -55,8 +55,8 @@ BEGIN
 				THEN N'Text parameters cannot be NULL; use an empty string.'
 			WHEN @at_time IS NOT NULL AND (@start_time IS NOT NULL OR @end_time IS NOT NULL)
 				THEN N'Use @at_time, or @start_time and @end_time, not both.'
-			WHEN @at_time IS NULL AND @start_time IS NULL AND (@minutes IS NULL OR @minutes <= 0)
-				THEN N'@minutes must be greater than 0.'
+			WHEN @at_time IS NULL AND @start_time IS NULL AND (@minutes IS NULL OR @minutes <= 0 OR @minutes > 43200)
+				THEN N'@minutes must be between 1 and 43200 (30 days, the QueryInsights retention).'
 			WHEN @start_time > COALESCE(@end_time,GETDATE())
 				THEN N'@start_time must be before @end_time.'
 			WHEN @min_duration_ms IS NULL OR @min_duration_ms < 0
@@ -65,6 +65,8 @@ BEGIN
 				THEN N'@top must be 1 or more.'
 			WHEN LOWER(@status) NOT IN ('','succeeded','failed','canceled','logged')
 				THEN N'@status must be empty, Succeeded, Failed, Canceled, or Logged.'
+			WHEN LOWER(@status) = 'logged' AND (@whoisactive_log = '' OR @group_by_query = 1)
+				THEN N'@status = Logged needs @whoisactive_log and cannot be used with @group_by_query.'
 			WHEN @filter_type IS NULL OR LOWER(@filter_type) NOT IN ('session','program','database','login','label','query_hash','statement_id','command')
 				OR @not_filter_type IS NULL OR LOWER(@not_filter_type) NOT IN ('session','program','database','login','label','query_hash','statement_id','command')
 				THEN N'@filter_type and @not_filter_type must be session, program, database, login, label, query_hash, statement_id, or command.'
@@ -87,10 +89,10 @@ BEGIN
 	BEGIN
 		SELECT JSON_VALUE(p.[value],'$[0]') AS parameter, JSON_VALUE(p.[value],'$[1]') AS data_type,
 			JSON_VALUE(p.[value],'$[2]') AS default_value, JSON_VALUE(p.[value],'$[3]') AS description
-		FROM OPENJSON(N'[["@minutes","int","60","Look back this many minutes from @end_time."],
-["@start_time","datetime2","NULL","Window start; overrides @minutes."],
-["@end_time","datetime2","NULL (now)","Window end."],
-["@at_time","datetime2","NULL","Only statements running at this moment."],
+		FROM OPENJSON(N'[["@minutes","int","60","Look back this many minutes from @end_time (1 to 43200)."],
+["@start_time","datetime2","NULL","Window start, in UTC like all times here; overrides @minutes."],
+["@end_time","datetime2","NULL (now)","Window end (UTC)."],
+["@at_time","datetime2","NULL","Only statements running at this moment (UTC)."],
 ["@filter","nvarchar(4000)","''''","Show only matching rows: a session ID (0 = all), a statement ID, or text with % and _ wildcards, case-insensitive."],
 ["@filter_type","varchar(20)","''session''","session, program, database, login, label, query_hash, statement_id, or command."],
 ["@not_filter","nvarchar(4000)","''''","Hide matching rows; same rules as @filter."],
@@ -203,14 +205,14 @@ BEGIN
 	[dd hh:mm:ss.mss] varchar(30) NULL,
 	[session_id] int NULL,
 	[sql_text] varchar(max) NULL,
-	[login_name] varchar(256) NULL,
+	[login_name] varchar(512) NULL,
 	[status] varchar(30) NULL,
 	[error_code] int NULL,
 	[start_time] datetime2(6) NULL,
 	[end_time] datetime2(6) NULL,
 	[queued_ms] bigint NULL,
-	[program_name] varchar(256) NULL,
-	[database_name] varchar(256) NULL,
+	[program_name] varchar(512) NULL,
+	[database_name] varchar(512) NULL,
 	[statement_type] varchar(100) NULL,
 	[CPU] bigint NULL,
 	[data_scanned_remote_storage_mb] decimal(18,3) NULL,
@@ -253,7 +255,10 @@ BEGIN
 	   old data; statements that started more than a day before the window are not included.
 	   QueryInsights stores command text with each quote doubled, so it is undoubled here.
 	   With @whoisactive_log, statements the log saw that history has not ingested yet are added
-	   with status Logged; their quotes are doubled first so the same undoubling applies. */
+	   with status Logged; their quotes are doubled first so the same undoubling applies. Only this
+	   warehouse's are added: the DMVs show every database on the endpoint, and another database's
+	   statements never reach this QueryInsights. A snapshot is timed just before the DMVs are read,
+	   so a statement can start after it; last_seen is kept at or after the start. */
 	SET @sql = CONVERT(nvarchar(max),N'') + N'
 	FROM ' + CASE WHEN @log IS NOT NULL AND @group_by_query = 0 THEN N'(
 		SELECT distributed_statement_id, submit_time, start_time, end_time, end_time AS last_seen, is_distributed,
@@ -271,10 +276,11 @@ BEGIN
 			REPLACE(g.sql_text,CHAR(39),REPLICATE(CHAR(39),2)), g.database_name, g.sql_command
 		FROM (SELECT dist_statement_id, start_time, login_name, session_id, program_name, query_hash, label,
 				sql_text, database_name, sql_command,
-				MAX(collection_time) OVER (PARTITION BY dist_statement_id) AS last_seen,
+				CASE WHEN MAX(collection_time) OVER (PARTITION BY dist_statement_id) < start_time THEN start_time
+					ELSE MAX(collection_time) OVER (PARTITION BY dist_statement_id) END AS last_seen,
 				ROW_NUMBER() OVER (PARTITION BY dist_statement_id ORDER BY collection_time DESC) AS rn
 			FROM ' + @log + N'
-			WHERE dist_statement_id IS NOT NULL AND start_time IS NOT NULL
+			WHERE dist_statement_id IS NOT NULL AND start_time IS NOT NULL AND database_name = DB_NAME()
 				AND collection_time >= DATEADD(day,-1,@start_time) AND collection_time <= DATEADD(day,1,@end_time)) g
 		WHERE g.rn = 1 AND NOT EXISTS (SELECT 1 FROM queryinsights.exec_requests_history x
 			WHERE x.distributed_statement_id = g.dist_statement_id AND x.start_time >= DATEADD(day,-2,@start_time))
@@ -301,7 +307,7 @@ BEGIN
 		SELECT b.dist_statement_id, STRING_AGG(CONVERT(varchar(12),b.blocking_session_id),'','')
 			WITHIN GROUP (ORDER BY b.blocking_session_id) AS blocking_session_ids
 		FROM (SELECT DISTINCT dist_statement_id, blocking_session_id FROM ' + @log + N'
-			WHERE dist_statement_id IS NOT NULL AND blocking_session_id IS NOT NULL
+			WHERE dist_statement_id IS NOT NULL AND blocking_session_id > 0
 				AND collection_time >= DATEADD(day,-1,@start_time) AND collection_time <= DATEADD(day,1,@end_time)) b
 		GROUP BY b.dist_statement_id) lb ON lb.dist_statement_id = h.distributed_statement_id' ELSE N'' END + N'
 	WHERE h.start_time <= @end_time AND ' + CASE WHEN @log IS NOT NULL AND @group_by_query = 0 THEN N'h.last_seen' ELSE N'h.end_time' END + N' >= @start_time
@@ -342,10 +348,10 @@ BEGIN
 		SUM(CASE WHEN g.status = ''Canceled'' THEN 1 ELSE 0 END) AS canceled_runs,
 		AVG(g.total_elapsed_time_ms) AS avg_ms, MIN(g.total_elapsed_time_ms) AS min_ms,
 		MAX(g.total_elapsed_time_ms) AS max_ms, SUM(g.total_elapsed_time_ms) AS total_ms,
-		SUM(g.allocated_cpu_time_ms) AS CPU,
-		CAST(SUM(COALESCE(g.data_scanned_remote_storage_mb,0) + COALESCE(g.data_scanned_memory_mb,0)
-			+ COALESCE(g.data_scanned_disk_mb,0)) AS decimal(18,3)) AS data_scanned_mb,
-		SUM(g.row_count) AS row_count, MIN(g.start_time) AS first_start_time, MAX(g.start_time) AS last_start_time,
+		' + CASE WHEN @get_resource_info = 1 THEN N'SUM(g.allocated_cpu_time_ms)' ELSE N'CAST(NULL AS bigint)' END + N' AS CPU,
+		' + CASE WHEN @get_resource_info = 1 THEN N'CAST(SUM(COALESCE(g.data_scanned_remote_storage_mb,0) + COALESCE(g.data_scanned_memory_mb,0)
+			+ COALESCE(g.data_scanned_disk_mb,0)) AS decimal(18,3))' ELSE N'CAST(NULL AS decimal(18,3))' END + N' AS data_scanned_mb,
+		' + CASE WHEN @get_resource_info = 1 THEN N'SUM(g.row_count)' ELSE N'CAST(NULL AS bigint)' END + N' AS row_count, MIN(g.start_time) AS first_start_time, MAX(g.start_time) AS last_start_time,
 		MAX(CASE WHEN g.rn = 1 THEN g.status END) AS last_status,
 		MAX(CASE WHEN g.rn = 1 THEN g.login_name END) AS last_login_name,
 		MAX(CASE WHEN g.rn = 1 THEN g.program_name END) AS last_program_name,
@@ -396,12 +402,12 @@ BEGIN
 		, h.root_batch_id
 		, ' + CASE WHEN @get_outer_command = 1 AND @log IS NOT NULL THEN N'COALESCE(oc.sql_command,h.logged_sql_command)' WHEN @get_outer_command = 1 THEN N'oc.sql_command' ELSE N'CAST(NULL AS varchar(max))' END + N' AS sql_command
 		, ' + CASE WHEN @get_session_info = 1 THEN N'ss.session_start_time' ELSE N'CAST(NULL AS datetime2(6))' END + N' AS session_start_time
-		, ' + CASE WHEN @get_session_info = 1 THEN N'JSON_OBJECT(''text_size'':ss.text_size,''language'':ss.language,
+		, ' + CASE WHEN @get_session_info = 1 THEN N'CASE WHEN ss.connection_id IS NULL THEN CAST(NULL AS varchar(max)) ELSE JSON_OBJECT(''text_size'':ss.text_size,''language'':ss.language,
 			''date_format'':ss.date_format,''date_first'':ss.date_first,''quoted_identifier'':ss.quoted_identifier,
 			''arithabort'':ss.arithabort,''ansi_null_dflt_on'':ss.ansi_null_dflt_on,''ansi_defaults'':ss.ansi_defaults,
 			''ansi_warnings'':ss.ansi_warnings,''ansi_padding'':ss.ansi_padding,''ansi_nulls'':ss.ansi_nulls,
 			''concat_null_yields_null'':ss.concat_null_yields_null,''transaction_isolation_level'':ss.transaction_isolation_level,
-			''lock_timeout'':ss.lock_timeout,''deadlock_priority'':ss.deadlock_priority)'
+			''lock_timeout'':ss.lock_timeout,''deadlock_priority'':ss.deadlock_priority) END'
 			ELSE N'CAST(NULL AS varchar(max))' END + N' AS additional_info
 		, ' + CASE WHEN @log IS NOT NULL THEN N'lb.blocking_session_ids' ELSE N'CAST(NULL AS varchar(4000))' END + N' AS blocking_session_ids
 		, ' + CASE WHEN @log IS NOT NULL THEN N'la.wait_info' ELSE N'CAST(NULL AS varchar(100))' END + N' AS wait_info

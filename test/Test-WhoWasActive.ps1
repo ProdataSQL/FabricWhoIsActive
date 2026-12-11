@@ -134,6 +134,7 @@ $destName = "WhoWasActive_Dest_$id"
 $label = "WhoWasActive_$id"
 $connections = [System.Collections.Generic.List[System.Data.Common.DbConnection]]::new()
 $job = $null
+$waitCommand = $null
 $failure = $null
 $cleanupFailures = [System.Collections.Generic.List[string]]::new()
 $procedurePath = Join-Path $PSScriptRoot '..\sp_whowasactive.sql'
@@ -190,7 +191,8 @@ try {
             "@sort_order = 'session_id; DROP TABLE x'","@sort_order = 'session_id, SESSION_ID DESC'",
             "@destination_table = 'a.b.c.d'","@whoisactive_log = 'a.b.c.d'",'@top = 0','@min_duration_ms = -1',
             '@filter = NULL',"@group_by_query = 1, @destination_table = 'x'",'@help = NULL',
-            "@group_by_query = 1, @sort_order = 'session_id'")) {
+            "@group_by_query = 1, @sort_order = 'session_id'",'@minutes = 43201',"@status = 'logged'",
+            "@status = 'logged', @whoisactive_log = 'x', @group_by_query = 1")) {
         $rejected = $false
         try { Invoke-Statement $monitor "EXEC dbo.sp_whowasactive $arguments" }
         catch { $rejected = $_.Exception.Message -match '50000|must|cannot|Use @' }
@@ -233,6 +235,12 @@ try {
     # Still running, so not in history: the log supplies it with status Logged.
     $gap = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @minutes = 30, @whoisactive_log = 'dbo.$logName', @status = 'logged', @filter_type = 'command', @filter = 'ALTER TABLE dbo.$fixtureName%'"
     Assert-Condition ($gap.Rows.Count -eq 1 -and $gap.Rows[0].status -eq 'Logged' -and $gap.Rows[0].end_time -is [DBNull] -and $gap.Rows[0].blocking_session_ids -eq [string]$blockerId -and $gap.Rows[0].session_id -eq $waiterId) 'A running statement in the sp_whoisactive log must be returned with status Logged.'
+    # Synthetic snapshots: one from another database on the endpoint, which this warehouse's
+    # history never ingests, and one whose request started just after the snapshot was timed.
+    $otherDbId = [guid]::NewGuid(); $lateId = [guid]::NewGuid()
+    Invoke-Statement $monitor "INSERT INTO dbo.$logName (session_id, sql_text, database_name, start_time, collection_time, dist_statement_id) VALUES ($monitorId, 'SELECT ''$label other db''', 'NotThisWarehouse', SYSDATETIME(), SYSDATETIME(), '$otherDbId'), ($monitorId, 'SELECT ''$label late''', DB_NAME(), DATEADD(millisecond, 50, SYSDATETIME()), SYSDATETIME(), '$lateId')"
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @minutes = 30, @whoisactive_log = 'dbo.$logName', @status = 'logged', @filter_type = 'command', @filter = 'SELECT ''$label %'"
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].dist_statement_id -eq $lateId -and $rows.Rows[0].'dd hh:mm:ss.mss' -ceq '00 00:00:00.000') 'Logged rows must leave out other databases and never have a negative duration.'
     Invoke-Statement $blocker 'ROLLBACK'
     $null = Wait-Job -Job $job -Timeout 60
     Assert-Condition ($job.State -eq 'Completed') 'The blocked ALTER TABLE must finish after the rollback.'
@@ -283,14 +291,29 @@ try {
     Assert-Condition (@($rows.Rows | Where-Object { $_.dist_statement_id -eq $alter.dist_statement_id }).Count -eq 1 -and @($rows.Rows | Where-Object { (& $toMs $_.'dd hh:mm:ss.mss') -lt $alterMs }).Count -eq 0) '@min_duration_ms must keep the blocked ALTER TABLE and drop shorter statements.'
     Write-Host 'PASS: @at_time window and minimum duration.'
 
+    # Snapshots with blocking_session_id = 0 mean "not blocked" (issue #14): one for the ALTER
+    # TABLE after its release, and one for a statement that was never blocked.
+    Invoke-Statement $monitor "INSERT INTO dbo.$logName (session_id, blocking_session_id, collection_time, dist_statement_id) VALUES ($waiterId, 0, SYSDATETIME(), '$($altered.Rows[0].dist_statement_id)'), ($monitorId, 0, SYSDATETIME(), '$($ok[0].dist_statement_id)')"
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'command', @filter = 'ALTER TABLE dbo.$fixtureName%', @whoisactive_log = 'dbo.$logName'"
-    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].status -eq 'Succeeded' -and $rows.Rows[0].blocking_session_ids -eq [string]$blockerId -and $rows.Rows[0].logged_snapshots -ge 1 -and $rows.Rows[0].wait_info -like 'LCK_M_SCH_M*') 'Once ingested, the statement must appear once, from history, with the blocker, wait, and snapshot count from the log.'
-    Write-Host 'PASS: join to the sp_whoisactive log.'
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].status -eq 'Succeeded' -and $rows.Rows[0].blocking_session_ids -ceq [string]$blockerId -and $rows.Rows[0].logged_snapshots -ge 2 -and $rows.Rows[0].wait_info -like 'LCK_M_SCH_M*') 'Once ingested, the statement must appear once, from history, with only its real blocker (no 0), the wait, and the snapshot count from the log.'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'statement_id', @filter = '$($ok[0].dist_statement_id)', @whoisactive_log = 'dbo.$logName'"
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].logged_snapshots -eq 1 -and $rows.Rows[0].blocking_session_ids -is [DBNull]) 'A statement logged only while unblocked must have no blocking_session_ids.'
+    Write-Host 'PASS: join to the sp_whoisactive log, including blocked-to-unblocked and never-blocked statements.'
 
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}_proc', @get_outer_command = 1, @get_session_info = 1"
     Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].sql_command -ceq "EXEC dbo.$procName @marker = 'it''s $id'") 'Outer command must show the procedure call exactly as sent.'
     Assert-Condition ($rows.Rows[0].session_start_time -isnot [DBNull] -and $rows.Rows[0].additional_info -like '{*') 'Session info must show the session start time and settings.'
-    Write-Host 'PASS: outer command, quote handling, and session info.'
+    # The monitor is still connected, so session history has no row for it (issue #14).
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}_ok', @get_session_info = 1"
+    Assert-Condition ($rows.Rows.Count -eq 2 -and @($rows.Rows | Where-Object { $_.session_start_time -isnot [DBNull] -or $_.additional_info -isnot [DBNull] }).Count -eq 0) 'Without session history, session_start_time and additional_info must both be NULL.'
+    Write-Host 'PASS: outer command, quote handling, and session info (present and absent).'
+
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}_ok', @get_resource_info = 0"
+    $resourceColumns = @('CPU','data_scanned_remote_storage_mb','data_scanned_memory_mb','data_scanned_disk_mb','row_count','result_cache_hit')
+    Assert-Condition ($rows.Rows.Count -eq 2 -and @(foreach ($row in $rows.Rows) { foreach ($column in $resourceColumns) { if ($row[$column] -isnot [DBNull]) { $column } } }).Count -eq 0) '@get_resource_info = 0 must return NULL resource columns.'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}_ok', @get_resource_info = 0, @group_by_query = 1"
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].runs -eq 2 -and $rows.Rows[0].CPU -is [DBNull] -and $rows.Rows[0].data_scanned_mb -is [DBNull] -and $rows.Rows[0].row_count -is [DBNull]) '@get_resource_info = 0 must also return NULL resource columns when grouping.'
+    Write-Host 'PASS: @get_resource_info = 0 in statement and grouped mode.'
 
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}%', @group_by_query = 1"
     $group = @($rows.Rows | Where-Object { $_.query_hash -eq $ok[0].query_hash })
@@ -311,18 +334,44 @@ catch {
     $failure = $_
 }
 finally {
-    if ($connections.Count -ge 2 -and $connections[1].State -eq 'Open') {
-        try { Invoke-Statement $connections[1] 'IF @@TRANCOUNT > 0 ROLLBACK' } catch { $cleanupFailures.Add("Blocker rollback failed: $_") }
-    }
-    if ($job) { $null = Wait-Job -Job $job -Timeout 60; Remove-Job -Job $job -Force }
-    if ($connections.Count -ge 1 -and $connections[0].State -eq 'Open') {
-        foreach ($drop in @("DROP TABLE IF EXISTS dbo.$destName","DROP TABLE IF EXISTS dbo.$logName",
-                "DROP PROCEDURE IF EXISTS dbo.$procName","DROP TABLE IF EXISTS dbo.$fixtureName")) {
-            try { Invoke-Statement $connections[0] $drop } catch { $cleanupFailures.Add("Cleanup failed ($drop): $_") }
+    # Every step records its own failure, so a cleanup error never replaces $failure,
+    # and the connections are disposed even if something unexpected goes wrong.
+    try {
+        if ($connections.Count -ge 2 -and $connections[1].State -eq 'Open') {
+            try { Invoke-Statement $connections[1] 'IF @@TRANCOUNT > 0 ROLLBACK' } catch { $cleanupFailures.Add("Blocker rollback failed: $_") }
+        }
+        $waiterStopped = $true
+        if ($job) {
+            $finished = @('Completed','Failed','Stopped')
+            try {
+                $null = Wait-Job -Job $job -Timeout 60
+                if ($job.State -notin $finished -and $waitCommand) {
+                    $waitCommand.Cancel()
+                    $null = Wait-Job -Job $job -Timeout 30
+                }
+            }
+            catch { $cleanupFailures.Add("Waiter job cleanup failed: $_") }
+            try { $waiterStopped = $job.State -in $finished } catch { $waiterStopped = $false }
+            if ($waiterStopped) {
+                try { Remove-Job -Job $job -Force } catch { $cleanupFailures.Add("Waiter job cleanup failed: $_") }
+                if ($waitCommand) { try { $waitCommand.Dispose() } catch { $cleanupFailures.Add("Waiter command disposal failed: $_") } }
+            }
+            else { $cleanupFailures.Add("Waiter did not stop; left dbo.$fixtureName in place.") }
+        }
+        if ($connections.Count -ge 1 -and $connections[0].State -eq 'Open') {
+            $drops = @("DROP TABLE IF EXISTS dbo.$destName","DROP TABLE IF EXISTS dbo.$logName","DROP PROCEDURE IF EXISTS dbo.$procName")
+            # Drop the fixture only once the waiter has finished or been canceled.
+            if ($waiterStopped) { $drops += "DROP TABLE IF EXISTS dbo.$fixtureName" }
+            foreach ($drop in $drops) {
+                try { Invoke-Statement $connections[0] $drop } catch { $cleanupFailures.Add("Cleanup failed ($drop): $_") }
+            }
         }
     }
-    foreach ($connection in $connections) {
-        try { $connection.Dispose() } catch { $cleanupFailures.Add("Connection disposal failed: $_") }
+    catch { $cleanupFailures.Add("Cleanup failed: $_") }
+    finally {
+        foreach ($connection in $connections) {
+            try { $connection.Dispose() } catch { $cleanupFailures.Add("Connection disposal failed: $_") }
+        }
     }
 }
 

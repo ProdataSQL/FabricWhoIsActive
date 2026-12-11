@@ -137,7 +137,8 @@ EXEC dbo.sp_whoisactive @get_outer_command = 1, @get_full_inner_text = 1;
 `@not_filter_type` say what each matches: `session` (the default), `program`,
 `database`, `login`, or `host`. Session filters take a session ID (`0` or empty means
 all). The other types use `LIKE`, so `%` and `_` are wildcards, and match
-case-insensitively. Both filters can be used together.
+case-insensitively. Both filters can be used together. Fabric currently leaves
+`host_name` empty, so a `host` filter can't pick out a machine.
 
 `@sort_order` is a comma-separated list of output columns, each optionally in
 `[brackets]` and followed by `ASC` (the default) or `DESC`, for example
@@ -184,6 +185,22 @@ so keep the 31 column names that `@return_schema` creates. Each call's rows shar
 statement says `<table_name>`. Logging needs `INSERT` permission on the table, as well as
 the usual DMV access. A call with nothing to log (no matching rows) inserts nothing.
 
+> **Log tables created with 2.1.0:** 2.1.1 widens `login_name`, `host_name`,
+> `database_name` and `program_name` from `varchar(128)` to `varchar(512)`. In a UTF-8
+> warehouse, `varchar(128)` holds 128 bytes rather than 128 characters, so a long name
+> with accented or other non-ASCII characters could make logging fail (error 2628).
+> Fabric can widen an existing table in place:
+>
+> ```sql
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN login_name varchar(512) NULL;
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN host_name varchar(512) NULL;
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN database_name varchar(512) NULL;
+> ALTER TABLE dbo.whoisactive_log ALTER COLUMN program_name varchar(512) NULL;
+> ```
+>
+> Tables created by `sp_whowasactive @return_schema` change the same way, from
+> `varchar(256)`, for `login_name`, `database_name` and `program_name`.
+
 The log grows with every call, so remove old rows on a schedule, for example
 `DELETE FROM dbo.whoisactive_log WHERE collection_time < DATEADD(day, -30, GETDATE());`.
 To review it, query it like any table:
@@ -194,7 +211,7 @@ SELECT collection_time, session_id, [dd hh:mm:ss.mss], blocking_session_id,
     login_name, program_name, sql_command, sql_text
 FROM dbo.whoisactive_log
 WHERE collection_time > DATEADD(day, -1, GETDATE())
-    AND (blocking_session_id IS NOT NULL OR [dd hh:mm:ss.mss] >= '00 00:10:00.000')
+    AND (blocking_session_id > 0 OR [dd hh:mm:ss.mss] >= '00 00:10:00.000')
     AND request_id IS NOT NULL
 ORDER BY collection_time, session_id;
 ```
@@ -425,6 +442,8 @@ them: a load that started two hours ago and finished 30 minutes ago is included.
 Rows are newest first, up to 1,000 (`@top`). `@minutes`, `@start_time` /
 `@end_time`, or `@at_time` (one moment) change the window. Statements that started
 more than a day before the window are not included, which keeps the scan short.
+All times, in the parameters and the output, are UTC, as in QueryInsights: 02:15
+Irish summer time is 01:15 UTC.
 
 **Hidden by default:**
 - Procedural statements that took under a second: assignments, `IF`, `TRY`/`CATCH`,
@@ -437,18 +456,18 @@ more than a day before the window are not included, which keeps the scan short.
 
 | Parameter | Default | Purpose |
 |---|---|---|
-| `@minutes` | `60` | Window length, counted back from `@end_time` |
-| `@start_time`, `@end_time` | `NULL`, now | Explicit window; `@start_time` overrides `@minutes` |
-| `@at_time` | `NULL` | Only statements running at that moment |
+| `@minutes` | `60` | Window length, counted back from `@end_time`; 1 to 43200 (30 days) |
+| `@start_time`, `@end_time` | `NULL`, now | Explicit window (UTC); `@start_time` overrides `@minutes` |
+| `@at_time` | `NULL` | Only statements running at that moment (UTC) |
 | `@filter`, `@filter_type` | `''`, `'session'` | `session`, `program`, `database`, `login`, `label`, `query_hash`, `statement_id` or `command`; text types take `%` and `_` wildcards and ignore case |
 | `@not_filter`, `@not_filter_type` | `''`, `'session'` | The same, to exclude |
 | `@min_duration_ms` | `0` | Hide shorter statements |
 | `@status` | `''` | `Succeeded`, `Failed`, `Canceled`, or `Logged` (see below) |
 | `@show_system_spids`, `@show_procedural` | `0` | See above |
 | `@group_by_query` | `0` | One row per `query_hash`: runs, failed and canceled runs, average, minimum, maximum and total duration, total CPU, data scanned, and the latest run's details |
-| `@get_resource_info` | `1` | CPU, data scanned, `row_count` and `result_cache_hit` |
+| `@get_resource_info` | `1` | CPU, data scanned, `row_count` and `result_cache_hit`; `0` returns them as `NULL`, also in the grouped totals |
 | `@get_outer_command` | `0` | `sql_command` shows the procedure call that ran the statement, with its parameter values |
-| `@get_session_info` | `0` | Session start time and settings. QueryInsights records a session only after it disconnects, so these are `NULL` for sessions still connected. |
+| `@get_session_info` | `0` | Session start time and settings. QueryInsights records a session only after it disconnects, so both `session_start_time` and `additional_info` are `NULL` for sessions still connected. |
 | `@whoisactive_log` | `''` | A `sp_whoisactive` log table: adds blocking and waits captured live, and statements not in history yet (see below) |
 | `@sort_order`, `@top` | `''`, `1000` | As in `sp_whoisactive` |
 | `@destination_table`, `@return_schema`, `@schema`, `@help` | | As in `sp_whoisactive` |
@@ -480,7 +499,9 @@ every minute from a pipeline or notebook, pass the log table as `@whoisactive_lo
   request's start to the last snapshot, `end_time` is `NULL`, and the history-only
   columns (`CPU`, data scanned, `row_count`, `statement_type`) are `NULL`. Once
   QueryInsights ingests a statement, its `Logged` row is replaced by the history row,
-  so each statement appears once. `@status = 'Logged'` shows only these rows.
+  so each statement appears once. `@status = 'Logged'` shows only these rows. Only
+  statements in the current warehouse are added: the log also sees other databases
+  on the same endpoint, and their statements never reach this warehouse's history.
 
 The log only catches statements that were running when a snapshot was taken, so
 statements shorter than the logging interval can still be missing until QueryInsights
@@ -599,6 +620,10 @@ parameters. It runs a small labelled workload, including a statement blocked whi
 `-HistoryTimeoutMinutes`, default 20), so a run usually takes 2 to 15 minutes. It
 needs Contributor or higher on the workspace and `dbo.sp_whoisactive` installed, and
 drops its own `dbo.WhoWasActive_*` objects afterwards.
+
+`test\Test-CleanupGuards.ps1` needs no database. It runs `Test-WhoWasActive.ps1`'s
+cleanup block with failures injected, and checks that the original test failure is
+still the one reported and that the remaining cleanup still runs.
 
 ## Sample workload
 
