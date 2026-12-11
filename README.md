@@ -20,6 +20,9 @@ Features:
 - optional implicit-transaction identification and session settings
 - native query labels and statement identifiers
 - approximate `percent_complete` and `eta_time` from QueryInsights history (see the warning below)
+- filters by session, program, database, login, or host, with wildcards (2.1)
+- custom sort order, and logging snapshots to a table (2.1)
+- the running procedure's name (`sql_command`), full batch text, and built-in help (2.1)
 
 ## V2 changes: column consolidation
 
@@ -74,9 +77,75 @@ EXEC dbo.sp_whoisactive @show_sleeping_spids = 2;
 
 -- Skip the QueryInsights history lookup (no percent_complete / eta_time; faster under load).
 EXEC dbo.sp_whoisactive @get_eta = 0;
+
+-- Parameters and output columns, with descriptions.
+EXEC dbo.sp_whoisactive @help = 1;
+
+-- Only Power BI sessions, hiding one login; wildcards are case-insensitive.
+EXEC dbo.sp_whoisactive @filter_type = 'program', @filter = '%Power BI%',
+    @not_filter_type = 'login', @not_filter = 'etl@contoso.com';
+
+-- One session; the longest-running first.
+EXEC dbo.sp_whoisactive @filter = '72';
+EXEC dbo.sp_whoisactive @sort_order = '[dd hh:mm:ss.mss] DESC';
+
+-- Which procedure is running, and the whole batch rather than the current statement.
+EXEC dbo.sp_whoisactive @get_outer_command = 1, @get_full_inner_text = 1;
 ```
 
-`@show_sleeping_spids` defaults to `1`: sessions without an active request are included only when they have an open transaction. `0` excludes them and `2` includes all visible user sessions. System sessions and the monitoring connection are excluded in all modes.
+`@show_sleeping_spids` defaults to `1`: sessions without an active request are included only when they have an open transaction. `0` excludes them and `2` includes all visible user sessions. System sessions (and the QueryInsights application) are excluded unless `@show_system_spids = 1`; the monitoring connection is excluded unless `@show_own_spid = 1`.
+
+### Filters and sort order (2.1)
+
+`@filter` keeps matching rows and `@not_filter` removes them; `@filter_type` and
+`@not_filter_type` say what each matches: `session` (the default), `program`,
+`database`, `login`, or `host`. Session filters take a session ID (`0` or empty means
+all). The other types use `LIKE`, so `%` and `_` are wildcards, and match
+case-insensitively. Both filters can be used together.
+
+`@sort_order` is a comma-separated list of output columns, each optionally in
+`[brackets]` and followed by `ASC` (the default) or `DESC`, for example
+`'[blocked_session_count] DESC, [start_time]'`. Unknown or repeated columns are
+rejected. Ties are broken by `session_id` and `request_id`. With no sort order, rows
+are ordered by `start_time`, as before.
+
+### Outer command and full text (2.1)
+
+`@get_full_inner_text = 1` makes `sql_text` the whole batch or module definition
+instead of the current statement.
+
+`@get_outer_command = 1` fills `sql_command`. When a procedure (or another module) is
+running, it shows `EXEC [schema].[name]`; for an ad hoc batch, it shows the whole
+batch. Unlike the SQL Server version, it can't show the exact command the client sent,
+including parameter values: Fabric doesn't support `sys.dm_exec_input_buffer`, denies
+`DBCC INPUTBUFFER`, and reports the module's handle for the connection too. For nested
+procedures, the innermost running module is named.
+
+### Logging snapshots to a table (2.1)
+
+Fabric Warehouse doesn't support `INSERT ... EXEC`, so to keep history, let the
+procedure write the rows itself. First create the table, using the statement
+`@return_schema` builds (Fabric types such as `varchar` and `datetime2(3)`):
+
+```sql
+DECLARE @schema varchar(max);
+EXEC dbo.sp_whoisactive @return_schema = 1, @destination_table = 'dbo.whoisactive_log',
+    @schema = @schema OUTPUT;
+EXEC (@schema);   -- or PRINT/SELECT @schema to review it first
+```
+
+Then log a snapshot on each call, for example from a pipeline or notebook schedule.
+With `@destination_table`, no result set is returned:
+
+```sql
+EXEC dbo.sp_whoisactive @destination_table = 'dbo.whoisactive_log',
+    @get_locks = 1, @find_block_leaders = 1, @get_outer_command = 1;
+```
+
+The table name can have one, two, or three parts. Rows are inserted by column name,
+so keep the 31 column names that `@return_schema` creates. Each call's rows share one
+`collection_time`. `@return_schema = 1` collects nothing; without a table name the
+statement says `<table_name>`.
 
 For active requests, `dd hh:mm:ss.mss` and `start_time` describe the whole request.
 `sql_text` shows the current statement when usable offsets are available; otherwise
@@ -222,11 +291,12 @@ for idle sessions. `label` is the native request label; it is not parsed from SQ
 text. The distributed statement ID identifies an execution but does not measure
 distributed performance. None of these fields requires QueryInsights.
 
-**Output columns:** the result always has the same 30 columns in a fixed order.
+**Output columns:** the result always has the same 31 columns in a fixed order
+(2.0 had 30; 2.1 appends `sql_command`, so existing column positions are unchanged).
 Optional columns are present and `NULL` when their option is off; locks and session
-settings are returned as JSON. If you store the output with `INSERT ... EXEC`, see the
-[v2.0.0 release notes](https://github.com/ProdataSQL/FabricWhoIsActive/releases/tag/v2.0.0)
-for the column changes from V1.
+settings are returned as JSON. `@help = 1` describes every column. For the column
+changes from V1, see the
+[v2.0.0 release notes](https://github.com/ProdataSQL/FabricWhoIsActive/releases/tag/v2.0.0).
 
 Other sources investigated on a Fabric daily endpoint:
 - `sys.dm_tran_database_transactions` is queryable, but its log counters were zero in the read-only probe; log metrics are not included in this procedure.
@@ -260,8 +330,11 @@ and troubleshoot workloads. `sp_whoisactive` gives an agent one call that answer
 workspace monitoring Eventhouse can't: both are history and lag behind.
 
 **Why it suits agents:**
-- **One call, one result set,** always the same 30 columns in the same order. There's
+- **One call, one result set,** always the same 31 columns in the same order. There's
   no need for the agent to work out DMV joins, statement offsets or blocking chains.
+  `@help = 1` describes every parameter and column, so an agent can discover them.
+- **Narrow and sort in the call:** `@filter`, `@not_filter` and `@sort_order` keep
+  results small.
 - **Structured details:** locks, session settings and other details are JSON, which
   agents can parse.
 - **Safe to run often:** it only reads, catches its own optional-read errors, and is
@@ -336,7 +409,7 @@ local SQL first. Omit it to test an existing installation; its definition must
 match the local source.
 
 **Run only in a test database.** The utility creates, alters, and drops its own
-`dbo.WhoIsActive_Test_*` table, requiring the corresponding permissions. It rolls
+`dbo.WhoIsActive_Test_*` and `dbo.WhoIsActive_Log_*` tables, requiring the corresponding permissions. It rolls
 back test transactions and closes connections without modifying existing workload
 tables or sessions. An unconfirmed CREATE is reported rather than automatically
 cleaned up. The script includes comment-based help; detailed coverage, synthetic
