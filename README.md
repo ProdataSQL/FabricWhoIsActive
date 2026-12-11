@@ -223,18 +223,11 @@ for idle sessions. `label` is the native request label; it is not parsed from SQ
 text. The distributed statement ID identifies an execution but does not measure
 distributed performance. None of these fields requires QueryInsights.
 
-**Compatibility:** the result preserves Bob Duffy's column names and relative order
-(including `eta_time` after `percent_complete`), renames `cpu` to Adam's `CPU`, and appends Adam Machanic's `tran_start_time`,
-`locks`, `implicit_tran`, `blocked_session_count`, and `additional_info` columns.
-Optional columns always exist and are `NULL` when disabled. This is not Adam's
-exact output schema: JSON replaces XML, numeric output is unformatted, and the
-transaction timestamp has the semantics described above. Update consumers using
-`INSERT ... EXEC` or positional column access. Default output also now includes
-idle sessions with open transactions.
-
-The result has 30 columns. The native `label` and `dist_statement_id` extensions
-are appended after `additional_info`, preserving the positions of the existing
-28 columns rather than inserting fields into the inherited output.
+**Output columns:** the result always has the same 30 columns in a fixed order.
+Optional columns are present and `NULL` when their option is off; locks and session
+settings are returned as JSON. If you store the output with `INSERT ... EXEC`, see the
+[v2.0.0 release notes](https://github.com/ProdataSQL/FabricWhoIsActive/releases/tag/v2.0.0)
+for the column changes from V1.
 
 Other sources investigated on a Fabric daily endpoint:
 - `sys.dm_tran_database_transactions` is queryable, but its log counters were zero in the read-only probe; log metrics are not included in this procedure.
