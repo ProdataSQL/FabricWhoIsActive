@@ -23,6 +23,7 @@ Features:
 - filters by session, program, database, login, or host, with wildcards (2.1)
 - custom sort order, and logging snapshots to a table (2.1)
 - the running procedure's name (`sql_command`), full batch text, and built-in help (2.1)
+- `sp_whowasactive`, a companion procedure for query history: what ran, failed, or was running at a given time (2.1)
 
 ## V2 changes: column consolidation
 
@@ -44,6 +45,8 @@ See [V2 changes](V2-changes.md) for the column changes, fixes, and how the ETA i
 - `@destination_table`, `@return_schema` and `@schema`, to log snapshots to a table ([details](#logging-snapshots-to-a-table-21))
 - `@get_outer_command`, which fills a new `sql_command` column, and `@get_full_inner_text` ([details](#outer-command-and-full-text-21))
 - `@show_own_spid`, `@show_system_spids`, and `@help`
+- a new companion procedure, [`sp_whowasactive`](#sp_whowasactive-query-history-21), for
+  statements that have finished, from QueryInsights history, in a similar layout
 
 Calls written for 2.0 work unchanged: the new parameters come after the existing ones,
 and `sql_command` is added as the last (31st) column.
@@ -61,6 +64,10 @@ Open `sp_whoisactive.sql` in a SQL editor connected to the intended Fabric Wareh
 database and execute the whole file. It creates or updates `dbo.sp_whoisactive`,
 then runs it once with default parameters. Installation requires permission to
 create or alter the procedure; monitoring requires access to the relevant DMVs.
+
+For query history, install [`sp_whowasactive`](#sp_whowasactive-query-history-21) the
+same way from `sp_whowasactive.sql`. It is optional and independent of
+`sp_whoisactive`.
 
 The installed version is in the procedure's header comment (`Version: ...`). To check it:
 
@@ -368,6 +375,105 @@ Limitations:
   - sys.dm_os_tasks
   - sys.dm_db_session_space_usage
 
+## sp_whowasactive: query history (2.1)
+
+`sp_whoisactive` shows what is running now. `sp_whowasactive` shows what has already
+run: finished statements from the warehouse's QueryInsights history
+(`queryinsights.exec_requests_history`), with the same conventions for filters, sort
+order, logging and help. Where a column means the same thing, it has the same name as
+in `sp_whoisactive`, such as `dd hh:mm:ss.mss`, `session_id`, `sql_text`,
+`query_hash` and `dist_statement_id`.
+
+```sql
+-- What ran in the last hour.
+EXEC dbo.sp_whowasactive;
+
+-- What was running at 02:15 last night?
+EXEC dbo.sp_whowasactive @at_time = '2026-12-11 02:15';
+
+-- The overnight window: pipeline statements over a minute, longest first.
+EXEC dbo.sp_whowasactive @start_time = '2026-12-10 22:00', @end_time = '2026-12-11 06:00',
+    @filter_type = 'program', @filter = 'Data Integration%', @min_duration_ms = 60000,
+    @sort_order = '[dd hh:mm:ss.mss] DESC';
+
+-- What failed in the last day?
+EXEC dbo.sp_whowasactive @minutes = 1440, @status = 'Failed';
+
+-- Heaviest queries this week, one row per query_hash.
+EXEC dbo.sp_whowasactive @minutes = 10080, @group_by_query = 1, @sort_order = '[CPU] DESC';
+
+-- Which procedure call (with its parameters) ran each statement of a labelled job?
+EXEC dbo.sp_whowasactive @filter_type = 'label', @filter = 'nightly%', @get_outer_command = 1;
+```
+
+Install it the same way as `sp_whoisactive`: run `sp_whowasactive.sql` in the
+warehouse. Reading QueryInsights requires Contributor or higher on the workspace.
+`EXEC dbo.sp_whowasactive @help = 1` lists every parameter and column.
+
+**Default window.** The last 60 minutes, including any statement that overlapped
+them: a load that started two hours ago and finished 30 minutes ago is included.
+Rows are newest first, up to 1,000 (`@top`). `@minutes`, `@start_time` /
+`@end_time`, or `@at_time` (one moment) change the window. Statements that started
+more than a day before the window are not included, which keeps the scan short.
+
+**Hidden by default:**
+- Procedural statements that took under a second: assignments, `IF`, `TRY`/`CATCH`,
+  `SET` and `PRINT`. Each line of a procedure is its own row in history, so a loop
+  would otherwise fill the result. `@show_procedural = 1` shows them.
+- QueryInsights' own queries and the `sp_set_session_context` calls Fabric clients
+  make when they connect. `@show_system_spids = 1` shows them.
+
+**Parameters:**
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `@minutes` | `60` | Window length, counted back from `@end_time` |
+| `@start_time`, `@end_time` | `NULL`, now | Explicit window; `@start_time` overrides `@minutes` |
+| `@at_time` | `NULL` | Only statements running at that moment |
+| `@filter`, `@filter_type` | `''`, `'session'` | `session`, `program`, `database`, `login`, `label`, `query_hash`, `statement_id` or `command`; text types take `%` and `_` wildcards and ignore case |
+| `@not_filter`, `@not_filter_type` | `''`, `'session'` | The same, to exclude |
+| `@min_duration_ms` | `0` | Hide shorter statements |
+| `@status` | `''` | `Succeeded`, `Failed` or `Canceled` |
+| `@show_system_spids`, `@show_procedural` | `0` | See above |
+| `@group_by_query` | `0` | One row per `query_hash`: runs, failed and canceled runs, average, minimum, maximum and total duration, total CPU, data scanned, and the latest run's details |
+| `@get_resource_info` | `1` | CPU, data scanned, `row_count` and `result_cache_hit` |
+| `@get_outer_command` | `0` | `sql_command` shows the procedure call that ran the statement, with its parameter values |
+| `@get_session_info` | `0` | Session start time and settings. QueryInsights records a session only after it disconnects, so these are `NULL` for sessions still connected. |
+| `@whoisactive_log` | `''` | A `sp_whoisactive` log table, for blocking and waits captured live |
+| `@sort_order`, `@top` | `''`, `1000` | As in `sp_whoisactive` |
+| `@destination_table`, `@return_schema`, `@schema`, `@help` | | As in `sp_whoisactive` |
+
+**What history adds.** `CPU` holds real values here (QueryInsights' allocated CPU
+time), unlike the always-`NULL` column in `sp_whoisactive`, along with data scanned
+from remote storage, memory and disk, `row_count`, `status`, `error_code`, and
+`queued_ms` (time between submission and start). `root_batch_id` groups the
+statements of one batch or procedure call. `sql_command` shows the whole procedure
+call with its parameters, which the live DMVs can't.
+
+**What history can't show:**
+- **Statements still running, or finished in the last few minutes.** QueryInsights
+  can take up to 15 minutes to show a statement; in testing it took between 30
+  seconds and 5 minutes. The `history_complete_until` column gives the latest
+  `end_time` ingested, so a statement missing after that time may not have arrived
+  yet. Use `sp_whoisactive` for anything current.
+- **Blocking, waits and locks.** QueryInsights doesn't record them. If you
+  [log `sp_whoisactive` snapshots](#logging-snapshots-to-a-table-21), pass the log
+  table as `@whoisactive_log`: rows are matched on `dist_statement_id` and gain
+  `blocking_session_ids`, `wait_info`, `blocked_session_count` and the number of
+  `logged_snapshots`.
+
+  ```sql
+  EXEC dbo.sp_whowasactive @minutes = 1440, @min_duration_ms = 60000,
+      @whoisactive_log = 'dbo.whoisactive_log';
+  ```
+- **Host name**, and anything older than QueryInsights keeps (30 days).
+
+**Performance.** On a test warehouse, a default call took about 700 ms and returned
+1,000 rows. About 400 ms of that is the `history_complete_until` lookup, which is
+skipped for windows that ended over an hour ago. Grouping a week of history took
+about 1.5 s. `@get_outer_command` looks up each statement's batch, so it is slower:
+about 2 s for 50 rows.
+
 ## Using with AI agents
 
 AI assistants and agents (Copilot, Claude and others) are increasingly used to watch
@@ -414,10 +520,11 @@ EXEC dbo.sp_whoisactive @show_sleeping_spids = 2;
 >   estimate, not a measurement; say so when you report it.
 > - `CPU`, `reads`, `writes` and `physical_reads` are always NULL on Fabric. Don't
 >   treat NULL as zero.
-> - For history (how long a query usually takes, what failed earlier, trends), query
->   `queryinsights.exec_requests_history`, which lags by about 15 minutes. Use the
->   workspace monitoring Eventhouse for other Fabric items. Join with `query_hash` or
->   `dist_statement_id`.
+> - For history (how long a query usually takes, what failed earlier, what was
+>   running at a given time, trends), call `sp_whowasactive`, which reads
+>   QueryInsights and can lag by up to 15 minutes; check `history_complete_until`
+>   before saying something didn't run. Use the workspace monitoring Eventhouse for
+>   other Fabric items. Join with `query_hash` or `dist_statement_id`.
 > - Don't kill sessions or change anything without asking the user first.
 
 **Typical prompts:**
@@ -461,6 +568,13 @@ tables or sessions. An unconfirmed CREATE is reported rather than automatically
 cleaned up. The script includes comment-based help; detailed coverage, synthetic
 fixtures, failure handling, and validation gaps are recorded in the accompanying
 commit description.
+
+`test\Test-WhoWasActive.ps1` tests `sp_whowasactive` the same way and takes the same
+parameters. It runs a small labelled workload, including a statement blocked while
+`sp_whoisactive` logs it, then waits for QueryInsights to show it (up to
+`-HistoryTimeoutMinutes`, default 20), so a run usually takes 2 to 15 minutes. It
+needs Contributor or higher on the workspace and `dbo.sp_whoisactive` installed, and
+drops its own `dbo.WhoWasActive_*` objects afterwards.
 
 ## Sample workload
 
