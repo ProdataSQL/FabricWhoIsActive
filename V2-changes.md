@@ -12,6 +12,36 @@ The synchronized fork snapshot at
 adds native `label` and `dist_statement_id` metadata, included in V2. Its historical
 sort-order correction does not restore QueryInsights estimation in this procedure.
 
+## Follow-up after merge
+
+The sections below describe V2 as proposed. The maintainers then made these changes,
+which supersede the parts of this document that say otherwise:
+
+- **ETA restored, hardened and opt-out.** `percent_complete` is filled again and
+  `eta_time` is back after it (30 columns), controlled by a new last parameter
+  `@get_eta bit = 1`. The README carries a warning that these are estimates. Each
+  risk in the [historical-estimate table](#failure-modes-removed-with-history-based-estimation)
+  is handled instead of removed:
+  H01 uses the most recent successful run; H02 ignores history of 0 ms and needs
+  at least 100 ms; H03 returns `NULL` once elapsed time passes the history, so it
+  stays below 100; H04 uses `real`; H05 keeps a past `eta_time` as an "overdue"
+  signal; H06 only matches requests in the current database; H07 uses
+  `nvarchar(max)`; H08 wraps the lookup in `TRY/CATCH` and returns `NULL` on error.
+  The engine's own `percent_complete` is used when it reports one. The lookup only
+  searches the last 14 days of QueryInsights history.
+  **Why:** on Fabric, a long request sits in `EDC_EXEC` and the DMVs cannot tell
+  busy from stalled. "Running longer than its last successful execution" is the only
+  live hint of a stall.
+- **Performance counters stay `NULL`.** Testing confirmed the V2 argument:
+  `cpu_time` was `-1` on every sample, and reads did not scale with work (see the
+  README for the numbers).
+- **Lower-case name.** The procedure is `dbo.sp_whoisactive` and the file is
+  `sp_whoisactive.sql`. Fabric object names are case-sensitive, so existing
+  installs must drop `dbo.sp_WhoIsActive` themselves.
+- **Caller transactions verified.** Fabric Warehouse rejects `SET XACT_ABORT`, and
+  a caught error inside a caller's transaction leaves it open and usable, so the
+  `TRY/CATCH` fallbacks are safe inside caller transactions.
+
 ## Change groups
 
 - **Adam columns enabled:** add missing blocking-chain and implicit-transaction
@@ -82,6 +112,8 @@ estimation risks and integration-utility changes are separate from live SQL fixe
 
 ### Failure modes removed with history-based estimation
 
+> Superseded by the [follow-up](#follow-up-after-merge): the estimate is restored with each risk below handled.
+
 V2 does not repair or replace the historical estimator; it removes that dependency
 from live monitoring. The removed path had these correctness and availability risks:
 
@@ -147,6 +179,9 @@ of the individual statement shown in `sql_text` or distributed worker execution.
 Related eliminated dependencies: [H06](#h06) and [H08](#h08).
 
 ### N2. Why the historical estimate was removed
+
+> Superseded by the [follow-up](#follow-up-after-merge): the maintainers kept the
+> estimate as an approximate, opt-out value with a README warning.
 
 Bob's implementation joined a running request's query hash to successful
 QueryInsights history, then compared current request elapsed time with a previous
@@ -227,7 +262,11 @@ Related lock fixes: [B16](#b16), [B17](#b17), [B18](#b18), [B19](#b19), and [B20
 
 ### N5. Output contract and compatibility
 
-V2 has **29 columns**: 25 names shared with Adam, including five unavailable
+> After the [follow-up](#follow-up-after-merge), the output has **30 columns**:
+> `eta_time` is restored after `percent_complete`, and `percent_complete` is the
+> approximate ETA rather than a typed `NULL`.
+
+As proposed, V2 has **29 columns**: 25 names shared with Adam, including five unavailable
 runtime columns, plus the Fabric identifier extensions `query_hash`,
 `query_plan_hash`, `label`, and `dist_statement_id`.
 

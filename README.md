@@ -19,40 +19,55 @@ Features:
 - optional transaction start times and lock details
 - optional implicit-transaction identification and session settings
 - native query labels and statement identifiers
+- approximate `percent_complete` and `eta_time` from QueryInsights history (see the warning below)
 
 ## V2 changes: column consolidation
 
 V2 consolidates the output around Adam Machanic's column names and limits live
 diagnostics to front-end sessions, transactions, locks, and blocking. It enables
-missing Adam diagnostics, adapts XML output to JSON, retains unavailable Adam
-runtime columns as `NULL`, and removes Bob's unreliable ETA. Fabric identifier
-extensions expose `query_hash`, `query_plan_hash`, `label`, and `dist_statement_id`.
+missing Adam diagnostics, adapts XML output to JSON, and retains unavailable Adam
+runtime columns as `NULL`. Bob's history-based ETA is kept as an approximate,
+hardened estimate (`@get_eta`). Fabric identifier extensions expose `query_hash`,
+`query_plan_hash`, `label`, and `dist_statement_id`.
 
 See [V2 changes and rationale](V2-changes.md) for the grouped column changes,
 compatibility notes, and the reasons behind each addition, removal, or adaptation.
 
 ## Installation
 
-Open `sp_WhoIsActive.sql` in a SQL editor connected to the intended Fabric Warehouse
-database and execute the whole file. It creates or updates `dbo.sp_WhoIsActive`,
+Open `sp_whoisactive.sql` in a SQL editor connected to the intended Fabric Warehouse
+database and execute the whole file. It creates or updates `dbo.sp_whoisactive`,
 then runs it once with default parameters. Installation requires permission to
 create or alter the procedure; monitoring requires access to the relevant DMVs.
+
+> **Upgrading from an earlier version:** the procedure is now named in lower case,
+> `dbo.sp_whoisactive`. Fabric Warehouse object names are case-sensitive (the catalog
+> collation is `Latin1_General_100_BIN2_UTF8`), so installing this script **does not
+> replace** an existing `dbo.sp_WhoIsActive`; the two would exist side by side. Drop
+> the old one and update any callers:
+>
+> ```sql
+> DROP PROCEDURE IF EXISTS dbo.sp_WhoIsActive;
+> ```
 
 ## Usage
 
 ```sql
 -- Active requests and idle sessions with an open transaction.
-EXEC dbo.sp_WhoIsActive;
+EXEC dbo.sp_whoisactive;
 
 -- Add the oldest visible session transaction and lock details.
-EXEC dbo.sp_WhoIsActive @get_transaction_info = 1, @get_locks = 1;
+EXEC dbo.sp_whoisactive @get_transaction_info = 1, @get_locks = 1;
 
 -- Add transitive blocking counts and front-end session settings.
-EXEC dbo.sp_WhoIsActive @find_block_leaders = 1, @get_additional_info = 1;
+EXEC dbo.sp_whoisactive @find_block_leaders = 1, @get_additional_info = 1;
 
 -- Active requests only, or all visible user sessions.
-EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 0;
-EXEC dbo.sp_WhoIsActive @show_sleeping_spids = 2;
+EXEC dbo.sp_whoisactive @show_sleeping_spids = 0;
+EXEC dbo.sp_whoisactive @show_sleeping_spids = 2;
+
+-- Skip the QueryInsights history lookup (no percent_complete / eta_time; faster under load).
+EXEC dbo.sp_whoisactive @get_eta = 0;
 ```
 
 `@show_sleeping_spids` defaults to `1`: sessions without an active request are included only when they have an open transaction. `0` excludes them and `2` includes all visible user sessions. System sessions and the monitoring connection are excluded in all modes.
@@ -65,12 +80,60 @@ duration of that individual statement or distributed execution.
 For idle sessions, elapsed time is the time since the last request ended (or login if no request has ended), `start_time` is that idle-start time, and `sql_text` is the last batch when connection metadata is accessible. Request identifiers and request-only fields are `NULL`.
 
 This procedure reports front-end sessions, transactions, locks, and blocking, not
-distributed execution telemetry. Adam's `CPU`, `reads`, `writes`, `physical_reads`,
-and `percent_complete` columns are retained as typed `NULL` values rather than
+distributed execution telemetry. Adam's `CPU`, `reads`, `writes`, and
+`physical_reads` columns are retained as typed `NULL` values rather than
 misrepresenting front-end counters as distributed metrics. No memory or execution
 row-count metrics are collected. Distributed execution metrics must be obtained
-separately through QueryInsights, whose ingestion can lag by about 15 minutes;
-QueryInsights is not used in this real-time procedure.
+separately through QueryInsights, whose ingestion can lag by about 15 minutes.
+
+In testing on a Fabric Warehouse, `sys.dm_exec_requests.cpu_time` (and the session-level
+`cpu_time`) returned `-1` for every sample, for both distributed queries and a CPU-bound
+front-end `WHILE` loop. `logical_reads`/`reads` stayed flat during each query and fell
+when the work increased 5.5x (958 → 321 logical reads), while QueryInsights recorded
+1,850 ms and 19,288 ms of allocated CPU for the same two queries. These counters do
+not describe query cost or progress on Fabric.
+
+To tell what an active request is doing, use `status` and `wait_info` instead:
+`running` with no wait is front-end work (procedural T-SQL, compilation);
+`EDC_EXEC` means the request is executing in the distributed engine; `LCK_*` waits
+with a `blocking_session_id` mean the request is blocked.
+
+### Approximate ETA (`percent_complete`, `eta_time`)
+
+> **Warning: these values are estimates, not measurements, and are often inaccurate.**
+> They compare the request's elapsed time with the elapsed time of the most recent
+> successful execution of the same `query_hash` in QueryInsights. They do not measure
+> completed work.
+
+With `@get_eta = 1` (the default), the procedure looks up QueryInsights history for the
+active requests' query hashes and returns:
+
+- `percent_complete`: the engine's own `percent_complete` when it reports one
+  (between 0 and 100); otherwise elapsed time as a percentage of the last successful
+  run's duration. It is `NULL` when there is no usable history (no successful run in
+  the last 14 days, a run under 100 ms, or a request in another database) and when
+  the request has already run longer than the historical duration, so it never
+  exceeds 100.
+- `eta_time`: `start_time` plus the last successful run's duration. **An `eta_time`
+  earlier than `collection_time` means the request has already run longer than its last
+  successful execution**: a useful hint that it may be stalled, blocked, or processing
+  more data than usual.
+
+Known reasons the estimate can be wrong:
+
+- Data volume, contention, capacity, caching, and parameter values change run time.
+- `query_hash` identifies the current statement; in a multi-statement batch or loop,
+  the request's elapsed time covers more than that statement.
+- QueryInsights ingestion lags by about 15 minutes, so very recent runs are not used,
+  and only runs from the last 14 days are searched.
+- Only the current database's QueryInsights history is searched; requests in other
+  databases get `NULL`.
+
+The lookup is best-effort: if QueryInsights cannot be read (permissions, availability,
+or any error), the ETA columns are `NULL` and the rest of the output is unaffected.
+It costs one QueryInsights query per call when requests are active (about 35 ms idle and
+about 375 ms extra while a large query was running in testing); use `@get_eta = 0` to
+skip it.
 
 `status` reports the request state, or the session state when there is no active
 request. `open_tran_count` is the session's open transaction count. With
@@ -142,12 +205,10 @@ Object locks include `object_id`, not a catalog name lookup that could itself wa
 
 Transaction and lock collection are off by default; `tran_start_time` and `locks` are then `NULL`. Visibility follows the caller's DMV permissions. Reading connection metadata can require higher permissions; if it is unavailable, idle sessions remain visible with `sql_text = NULL`. Explicit transaction/lock collection requires permission to read the corresponding DMVs.
 
-Call outside explicit caller transactions when connection-metadata permissions are
-restricted. The permission probe's transaction-state effects with `XACT_ABORT`
-under a lower-privileged Fabric identity have not been verified.
-
-Historical estimates and Bob's `eta_time` column are removed. Request elapsed
-time cannot safely be compared with statement history to estimate progress.
+The optional reads (the QueryInsights ETA lookup and the connection-metadata probe)
+catch their own errors. Calling the procedure inside your own transaction is safe:
+Fabric Warehouse does not support `SET XACT_ABORT`, and in testing a caught error
+left the caller's transaction open and usable.
 
 **Fabric identifier extensions:** `query_hash`, `query_plan_hash`, `label`, and
 `dist_statement_id` come directly from active request metadata. They are `NULL`
@@ -155,8 +216,8 @@ for idle sessions. `label` is the native request label; it is not parsed from SQ
 text. The distributed statement ID identifies an execution but does not measure
 distributed performance. None of these fields requires QueryInsights.
 
-**Compatibility:** the result preserves Bob Duffy's remaining column names and
-relative order, renames `cpu` to Adam's `CPU`, removes `eta_time`, and appends Adam Machanic's `tran_start_time`,
+**Compatibility:** the result preserves Bob Duffy's column names and relative order
+(including `eta_time` after `percent_complete`), renames `cpu` to Adam's `CPU`, and appends Adam Machanic's `tran_start_time`,
 `locks`, `implicit_tran`, `blocked_session_count`, and `additional_info` columns.
 Optional columns always exist and are `NULL` when disabled. This is not Adam's
 exact output schema: JSON replaces XML, numeric output is unformatted, and the
@@ -164,9 +225,9 @@ transaction timestamp has the semantics described above. Update consumers using
 `INSERT ... EXEC` or positional column access. Default output also now includes
 idle sessions with open transactions.
 
-The result has 29 columns. The native `label` and `dist_statement_id` extensions
+The result has 30 columns. The native `label` and `dist_statement_id` extensions
 are appended after `additional_info`, preserving the positions of the existing
-27 columns rather than inserting fields into the inherited output.
+28 columns rather than inserting fields into the inherited output.
 
 Other sources investigated on a Fabric daily endpoint:
 - `sys.dm_tran_database_transactions` is queryable, but its log counters were zero in the read-only probe; log metrics are not included in this procedure.
@@ -178,7 +239,7 @@ These observations apply to the tested daily endpoint and permissions; availabil
 Limitations:
 - Live query-plan retrieval through `sys.dm_exec_query_plan`, `sys.dm_exec_text_query_plan`, and `sys.dm_exec_query_statistics_xml` was not supported on the tested endpoint. This does not rule out estimated plans through `SHOWPLAN_XML`.
 - Wait stats are pretty generic
-- Distributed CPU, I/O, memory, and progress metrics are intentionally not reported.
+- Distributed CPU, I/O, and memory metrics are not reported; progress is only the approximate history-based ETA.
 - No XML or ring buffer support in Fabric
 - The following sources returned unsupported errors on the tested Fabric Warehouse daily endpoint:
   - sys.dm_os_sys_info
