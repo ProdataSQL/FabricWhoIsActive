@@ -250,14 +250,14 @@ try {
         'percent_complete','eta_time','host_name','database_name','program_name','start_time',
         'login_time','request_id','query_plan_hash','query_hash','collection_time',
         'tran_start_time','locks','implicit_tran','blocked_session_count','additional_info',
-        'label','dist_statement_id'
+        'label','dist_statement_id','sql_command'
     )
-    Assert-Condition (($rows.Columns.ColumnName -join ',') -ceq ($expectedColumns -join ',')) 'Output must contain the supported Adam columns, the approximate ETA columns, and valid inherited identifiers.'
+    Assert-Condition (($rows.Columns.ColumnName -join ',') -ceq ($expectedColumns -join ',')) 'Output must contain the supported Adam columns, the approximate ETA columns, valid inherited identifiers, and sql_command last.'
     Assert-Condition ($rows.Select("session_id = $monitorId").Count -eq 0) 'Monitor must exclude itself.'
     Assert-Condition ($rows.Select("session_id = $blockerId OR session_id = $waiterId").Count -eq 0) 'Default output must exclude ordinary idle sessions.'
     Assert-Condition ($rows.Select('cpu IS NOT NULL OR reads IS NOT NULL OR writes IS NOT NULL OR physical_reads IS NOT NULL').Count -eq 0) 'Front-end output must not claim distributed execution metrics.'
     Assert-Condition ($rows.Select('percent_complete >= 100 OR percent_complete < 0').Count -eq 0) 'Approximate percent_complete must stay below 100 and is NULL when the history is exceeded.'
-    Assert-Condition ($rows.Select('implicit_tran IS NOT NULL OR blocked_session_count IS NOT NULL OR additional_info IS NOT NULL').Count -eq 0) 'Optional front-end diagnostics must be NULL when disabled.'
+    Assert-Condition ($rows.Select('implicit_tran IS NOT NULL OR blocked_session_count IS NOT NULL OR additional_info IS NOT NULL OR sql_command IS NOT NULL').Count -eq 0) 'Optional front-end diagnostics must be NULL when disabled.'
     Write-Host 'PASS: default schema and front-end-only diagnostics.'
 
     $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2'
@@ -270,7 +270,10 @@ try {
 
     foreach ($arguments in @('@show_sleeping_spids = 3','@show_sleeping_spids = NULL',
         '@get_transaction_info = NULL','@get_locks = NULL',
-        '@find_block_leaders = NULL','@get_additional_info = NULL')) {
+        '@find_block_leaders = NULL','@get_additional_info = NULL','@show_own_spid = NULL',
+        "@filter_type = 'app', @filter = 'x'","@filter = 'abc'","@not_filter = '1; SELECT 1'",
+        "@sort_order = '[nope]'","@sort_order = 'session_id; DROP TABLE x'","@sort_order = 'session_id, SESSION_ID DESC'",
+        "@destination_table = 'a.b.c.d'",'@filter = NULL')) {
         $rejected = $false
         try { Invoke-Statement $monitor "EXEC dbo.sp_whoisactive $arguments" }
         catch [System.Data.Common.DbException] {
@@ -281,6 +284,59 @@ try {
         Assert-Condition $rejected "Invalid arguments must be rejected: $arguments"
     }
     Write-Host 'PASS: invalid parameter validation.'
+
+    $help = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @help = 1'
+    Assert-Condition ($help.Rows.Count -eq 19 -and $help.Rows[0].parameter -eq '@show_sleeping_spids') 'Help must list every parameter.'
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @show_own_spid = 1'
+    Assert-Condition ($rows.Select("session_id = $monitorId").Count -eq 1) '@show_own_spid must include the monitor.'
+    $system = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @show_system_spids = 1'
+    $user = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2'
+    Assert-Condition ($system.Rows.Count -ge $user.Rows.Count) '@show_system_spids must only add sessions.'
+    Write-Host 'PASS: help, own session, and system sessions.'
+
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @filter = '$blockerId'"
+    Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].session_id -eq $blockerId) 'A session filter must return only that session.'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @not_filter = '$blockerId'"
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 0 -and $rows.Select("session_id = $waiterId").Count -eq 1) 'A session not-filter must remove only that session.'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @filter_type = 'program', @filter = 'fabricwhoisactive.diag%'"
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1 -and $rows.Select("program_name <> 'FabricWhoIsActive.Diagnostics'").Count -eq 0) 'Program filters must use case-insensitive wildcards.'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @not_filter_type = 'program', @not_filter = '%WhoIsActive.Diag%'"
+    Assert-Condition ($rows.Select("session_id = $blockerId OR session_id = $waiterId").Count -eq 0) 'Program not-filters must remove matching sessions.'
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @filter_type = 'database', @filter = '$($Database.ToUpperInvariant())'"
+    Assert-Condition ($rows.Select("session_id = $blockerId").Count -eq 1) 'Database filters must match case-insensitively.'
+    foreach ($type in 'login','host') {
+        $rows = Invoke-Query $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @filter_type = '$type', @filter = 'no match %'"
+        Assert-Condition ($rows.Rows.Count -eq 0) "A $type filter without matches must return no rows."
+    }
+    Write-Host 'PASS: session, program, database, login, and host filters.'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @sort_order = ''[session_id] DESC'''
+    $ids = @($rows.Rows | ForEach-Object { [int]$_.session_id })
+    Assert-Condition (($ids -join ',') -eq (($ids | Sort-Object -Descending) -join ',')) '@sort_order must sort by the named column and direction.'
+    $null = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @sort_order = ''dd hh:mm:ss.mss desc, [status], CPU, [blocked_session_count] DESC'''
+    Write-Host 'PASS: sort order, including the elapsed-time and constant columns.'
+
+    $rows = Invoke-Query $monitor 'EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @get_outer_command = 1, @get_full_inner_text = 1'
+    $idle = @($rows.Select("session_id = $blockerId"))
+    Assert-Condition ($idle.Count -eq 1 -and $idle[0].sql_command -is [string] -and $idle[0].sql_command -ceq $idle[0].sql_text) 'An idle ad hoc batch must appear whole in sql_text and sql_command.'
+    Write-Host 'PASS: outer command and full inner text for ad hoc batches.'
+
+    $logName = 'WhoIsActive_Log_' + [guid]::NewGuid().ToString('N').Substring(0,12)
+    $schemaRows = Invoke-Query $monitor "DECLARE @s varchar(max); EXEC dbo.sp_whoisactive @return_schema = 1, @destination_table = 'dbo.$logName', @schema = @s OUTPUT; SELECT @s AS create_table;"
+    $createTable = [string]$schemaRows.Rows[0].create_table
+    Assert-Condition ($createTable.StartsWith("CREATE TABLE [dbo].[$logName]")) '@return_schema must describe the destination table.'
+    try {
+        Invoke-Statement $monitor $createTable
+        Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = 'dbo.$logName', @get_outer_command = 1, @get_locks = 1"
+        Invoke-Statement $monitor "EXEC dbo.sp_whoisactive @show_sleeping_spids = 2, @destination_table = '$Database.dbo.$logName'"
+        $logged = Invoke-Query $monitor "SELECT COUNT(DISTINCT collection_time) AS snapshots,SUM(CASE WHEN session_id = $blockerId THEN 1 ELSE 0 END) AS blocker_rows,SUM(CASE WHEN session_id = $blockerId AND sql_command IS NOT NULL AND locks LIKE '{%' THEN 1 ELSE 0 END) AS detailed_rows FROM dbo.$logName"
+        Assert-Condition ($logged.Rows[0].snapshots -eq 2 -and $logged.Rows[0].blocker_rows -eq 2 -and $logged.Rows[0].detailed_rows -eq 1) 'Each @destination_table call must log one snapshot with its optional columns.'
+    }
+    finally {
+        try { Invoke-Statement $monitor "DROP TABLE IF EXISTS dbo.$logName" }
+        catch { $cleanupFailures.Add("Possible orphaned log table dbo.${logName}: $_") }
+    }
+    Write-Host 'PASS: return schema and logging snapshots to a table.'
 
     $createAttempted = $true
     Invoke-Statement $monitor "CREATE TABLE $fixture (id int NOT NULL, test_value int NOT NULL)"
@@ -355,10 +411,10 @@ CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(n)
     # Execute controlled copies of the production body; never install these DMV fixtures.
     $bodyMatch = [regex]::Match($source,'(?s)\bAS\s+BEGIN\s*(?<body>.*)\r?\nEND\s*\r?\nGO')
     Assert-Condition $bodyMatch.Success 'The production body must be located for controlled DMV fixtures.'
-    $body = "DECLARE @find_block_leaders bit=0,@get_additional_info bit=0,@get_eta bit=0;`n" + $bodyMatch.Groups['body'].Value
+    $body = "DECLARE @find_block_leaders bit=0,@get_additional_info bit=0,@get_eta bit=0,@filter sysname=N'',@filter_type varchar(10)='session',@not_filter sysname=N'',@not_filter_type varchar(10)='session',@show_own_spid bit=0,@show_system_spids bit=0,@get_full_inner_text bit=0,@get_outer_command bit=0,@sort_order varchar(500)='',@destination_table varchar(4000)='',@return_schema bit=0,@schema varchar(max),@help bit=0;`n" + $bodyMatch.Groups['body'].Value
 
     $nativeBody = $body.Replace('s.session_id <> @@SPID','s.session_id = @@SPID').Replace(
-        "s.session_id,r.request_id'","s.session_id,r.request_id OPTION(LABEL=''WhoIsActiveNativeLabelProbe'')'")
+        "s.session_id,r.request_id')","s.session_id,r.request_id OPTION(LABEL=''WhoIsActiveNativeLabelProbe'')')")
     $nativeRows = Invoke-Query $monitor ("DECLARE @show_sleeping_spids tinyint=0,@get_transaction_info bit=0,@get_locks bit=0; " + $nativeBody)
     Assert-Condition ($nativeRows.Rows.Count -eq 1) 'The labeled self-request fixture must return exactly one active request.'
     $native = $nativeRows.Rows[0]

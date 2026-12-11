@@ -31,8 +31,8 @@ for upgrade steps, see the [v2.0.0 release notes](https://github.com/ProdataSQL/
 
 ## Output columns
 
-The result always has 30 columns in a fixed order. Optional columns are present and
-`NULL` when their option is off.
+The result always has 30 columns in a fixed order (31 from 2.1, which appends
+`sql_command`). Optional columns are present and `NULL` when their option is off.
 
 | Change from V1 | Columns |
 |---|---|
