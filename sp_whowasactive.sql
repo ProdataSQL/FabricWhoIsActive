@@ -1,4 +1,4 @@
-/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.2.0 (2026-12-11) ******/
+/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.3.0 (2026-12-12) ******/
 SET ANSI_NULLS ON
 GO
 
@@ -7,7 +7,7 @@ GO
 /*********************************************************************************************
 Fabric sp_whowasactive by Bob Duffy. bob@prodata.ie
 
-Version: 2.2.0 (2026-12-11)
+Version: 2.3.0 (2026-12-12)
 Releases and upgrade notes: https://github.com/ProdataSQL/FabricWhoIsActive/releases
 
 Companion to sp_whoisactive: shows statements that have finished, from this warehouse's
@@ -325,18 +325,16 @@ BEGIN
 		AND (COALESCE(h.statement_type,'''') NOT IN (''ASSIGN'',''COND'',''BEGIN TRY'',''END TRY'',''BEGIN CATCH'',''END CATCH'',
 			''SET ON/OFF'',''SET CMD'',''SET ROWCNT'',''SET TXTSIZE'',''SET TRANSACTION ISOLATION LEVEL'',
 			''SELECT WITHOUT QUERY'',''PRINT'',''GOTO'',''RETURN NONE'') OR h.total_elapsed_time_ms >= 1000)' END
+		/* Housekeeping: Fabric clients send EXEC sp_set_session_context '...' when they connect. One
+		   prefix LIKE hides exactly that; the character after the name must not continue it, so
+		   procedures such as sp_set_session_context_custom stay visible. Hand-typed EXECUTE, sys. or
+		   bracketed calls are shown: parsing them made every call up to 50 times slower, because
+		   QueryInsights command text can hold a whole batch. */
 		+ CASE WHEN @show_system_spids = 1 THEN N'' ELSE N'
 		AND COALESCE(h.program_name,'''') <> ''QueryInsights''
-		AND NOT EXISTS (
-			SELECT 1
-			FROM (SELECT LTRIM(TRANSLATE(COALESCE(h.command,''''),CHAR(9) + CHAR(10) + CHAR(13),''   '')) AS command_text) hk
-			CROSS APPLY (SELECT CHARINDEX('' '',hk.command_text + '' '') AS keyword_end) kw
-			CROSS APPLY (SELECT LTRIM(SUBSTRING(hk.command_text,kw.keyword_end + 1,2147483647)) AS call_text) pc
-			CROSS APPLY (SELECT LEFT(pc.call_text,PATINDEX(''%[- ;(/]%'',pc.call_text + '' '') - 1) AS procedure_name) pn
-			WHERE LEFT(hk.command_text,kw.keyword_end - 1) COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 IN (''EXEC'',''EXECUTE'')
-				AND PARSENAME(pn.procedure_name,1) COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 = ''sp_set_session_context''
-				AND COALESCE(PARSENAME(pn.procedure_name,2),N''sys'') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8 = N''sys''
-				AND PARSENAME(pn.procedure_name,3) IS NULL AND PARSENAME(pn.procedure_name,4) IS NULL)' END
+		AND LTRIM(COALESCE(h.command,''''),CHAR(9) + CHAR(10) + CHAR(13) + '' '') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8
+			NOT LIKE ''EXEC['' + CHAR(9) + CHAR(10) + CHAR(13) + '' ]sp[_]set[_]session[_]context[^a-z0-9_#@$]%''
+				COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END
 		/* @filter / @not_filter: values are passed as parameters, never concatenated. */
 		+ CASE WHEN @filter = N'' OR (LOWER(@filter_type) = 'session' AND TRY_CONVERT(int,@filter) = 0) THEN N''
 			ELSE N'

@@ -288,13 +288,16 @@ try {
     Assert-Condition ($rows.Rows.Count -eq 0) 'sp_set_session_context must be hidden by default, whatever its case and leading whitespace.'
     Write-Host 'PASS: housekeeping filter ignores case and leading whitespace.'
 
+    # Only the form Fabric clients send is hidden: EXEC, one whitespace character, the plain name, then a
+    # character that can't continue the name. Hand-typed EXECUTE, sys. and bracketed calls stay visible,
+    # because recognising every spelling made each call up to 50 times slower.
     $housekeepingCases = @(
         @{ Text = "EXEC sp_set_session_context @key=N'test', @value=1"; Hidden = $true },
-        @{ Text = "EXEC sys.sp_set_session_context @key=N'test', @value=1"; Hidden = $true },
-        @{ Text = "EXECUTE sp_set_session_context @key=N'test', @value=1"; Hidden = $true },
+        @{ Text = "EXEC sys.sp_set_session_context @key=N'test', @value=1"; Hidden = $false },
+        @{ Text = "EXECUTE sp_set_session_context @key=N'test', @value=1"; Hidden = $false },
         @{ Text = "EXEC`tsp_set_session_context @key=N'test', @value=1"; Hidden = $true },
-        @{ Text = "`r`n  eXeCuTe`r`n [sys].[sp_set_session_context] @key=N'test', @value=1"; Hidden = $true },
-        @{ Text = 'EXEC [sp_set_session_context];'; Hidden = $true },
+        @{ Text = "`r`n  eXeCuTe`r`n [sys].[sp_set_session_context] @key=N'test', @value=1"; Hidden = $false },
+        @{ Text = 'EXEC [sp_set_session_context];'; Hidden = $false },
         @{ Text = "EXEC sp_set_session_context/*trace*/ @key=N'test', @value=1"; Hidden = $true },
         @{ Text = "EXEC sp_set_session_context--trace`r`n @key=N'test', @value=1"; Hidden = $true },
         @{ Text = 'EXEC sp_set_session_context_custom @p=1'; Hidden = $false },
@@ -303,6 +306,8 @@ try {
         @{ Text = 'EXEC "sp_set_session_context-custom" @p=1'; Hidden = $false },
         @{ Text = 'EXEC "sp_set_session_context/custom" @p=1'; Hidden = $false },
         @{ Text = 'EXEC dbo.sp_set_session_context_custom @p=1'; Hidden = $false },
+        @{ Text = 'EXEC sp_set_session_context#tmp @p=1'; Hidden = $false },
+        @{ Text = "  exec sp_set_session_context @key=N'test', @value=1"; Hidden = $true },
         @{ Text = 'EXEC dbo.sp_set_session_context @p=1'; Hidden = $false },
         @{ Text = 'EXEC [sys.sp_set_session_context] @p=1'; Hidden = $false },
         @{ Text = "EXEC(N'SELECT 1')"; Hidden = $false },
@@ -318,9 +323,9 @@ try {
         $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @minutes=30, @whoisactive_log='dbo.$logName', @status='logged', @filter_type='label', @filter='${label}_housekeeping', @show_system_spids=$showSystem"
         $expectedIds = @($housekeepingCases | Where-Object { $showSystem -eq 1 -or -not $_.Hidden } | ForEach-Object Id | Sort-Object)
         $actualIds = @($rows.Rows | ForEach-Object { $_.dist_statement_id.ToString() } | Sort-Object)
-        Assert-Condition (($actualIds -join ',') -ceq ($expectedIds -join ',')) "Housekeeping recognition must match whole system procedure names and respect @show_system_spids=$showSystem."
+        Assert-Condition (($actualIds -join ',') -ceq ($expectedIds -join ',')) "Housekeeping must hide only the client form of sp_set_session_context and respect @show_system_spids=$showSystem."
     }
-    Write-Host 'PASS: exact housekeeping names, EXEC/EXECUTE, whitespace, qualification, and the system override.'
+    Write-Host 'PASS: housekeeping hides the client form only, keeps look-alike names, and the system override shows all.'
 
     $alter = $altered.Rows[0]
     $middle = $alter.start_time.AddTicks([long](($alter.end_time - $alter.start_time).Ticks / 2))
