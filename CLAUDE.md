@@ -8,10 +8,12 @@ This repo holds Fabric Warehouse versions of two procedures:
 
 ## Standards and decisions
 
-- Read [.claude/memory/tsql_standards.md](.claude/memory/tsql_standards.md) before you write or review T-SQL.
-  Fabric differs from SQL Server in ways that matter (compile cost, collation, UTF-8, JSON support).
+- Follow the T-SQL standards when you write or review T-SQL. They are imported below, so they load with this
+  file. Fabric differs from SQL Server in ways that matter (compile cost, collation, UTF-8, JSON support).
 - Record new standards and decisions in `.claude/memory/`, with the reason. Not in personal or
   agent-private memory. See [.claude/memory/README.md](.claude/memory/README.md).
+
+@.claude/memory/tsql_standards.md
 
 ## Repo conventions
 
