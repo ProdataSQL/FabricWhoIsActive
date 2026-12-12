@@ -6,17 +6,23 @@ This repo holds Fabric Warehouse versions of two procedures:
 - `sp_whowasactive.sql`: shows past activity from QueryInsights (`queryinsights.exec_requests_history`),
   and from the `sp_whoisactive` log table.
 
-## Standards and decisions
+## Team memory
 
-- Follow the T-SQL standards when you write or review T-SQL. They are imported below, so they load with this
-  file. Fabric differs from SQL Server in ways that matter (compile cost, collation, UTF-8, JSON support).
+The team's shared memory is in [memories/](memories/README.md), at the top of the repo. It is shared with
+GitHub Copilot, so it isn't under `.claude/`. Its index, imported below, loads at the start of every session
+and lists each memory file and when to read it.
+
+- Follow the T-SQL standards when you write or review T-SQL. They are imported below too. Fabric differs
+  from SQL Server in ways that matter (compile cost, collation, UTF-8, JSON support).
 - Before running tests, opening a PR or releasing, read
-  [.claude/memory/testing-and-releases.md](.claude/memory/testing-and-releases.md).
-- When reviewing or revisiting a choice, check [.claude/memory/decisions-log.md](.claude/memory/decisions-log.md).
-- Record new standards, lessons and decisions in `.claude/memory/`, with the reason. Not in personal or
-  agent-private memory, and not one entry per bug fix. See [.claude/memory/README.md](.claude/memory/README.md).
+  [memories/testing-and-releases.md](memories/testing-and-releases.md).
+- When reviewing or revisiting a choice, check [memories/decisions-log.md](memories/decisions-log.md).
+- Record all team memories (standards, lessons and decisions) in `memories/`, with the reason, and add any
+  new file to the index. Not in personal or agent-private memory, and not one entry per bug fix.
 
-@.claude/memory/tsql-standards.md
+@memories/README.md
+
+@memories/tsql-standards.md
 
 ## Repo conventions
 
