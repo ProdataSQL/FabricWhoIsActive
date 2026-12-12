@@ -99,7 +99,9 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
   minutes to arrive. For running statements, use the DMVs.
 - **Command text has each quote doubled.** Undo it before showing or comparing the text.
 - **Command text has no leading whitespace.** QueryInsights strips it: none of 456,431 statements over 30
-  days started with a space, tab or line break. Don't `LTRIM` it; that only adds cost.
+  days started with a space, tab or line break. Don't `LTRIM` it; that only adds cost. Text from the
+  `sp_whoisactive` log is raw DMV text and can start with whitespace, so a filter that also sees log
+  rows (`sp_whowasactive @whoisactive_log`) keeps `LTRIM`. On Dev it cost about 40 ms per 450,000 rows.
 - **Bound every scan on `start_time`,** so QueryInsights can skip old data.
 - **In per-row filters on long text such as `command`, use prefix `LIKE` patterns.** Avoid functions that
   process the whole string: `REPLACE`, `TRANSLATE`, `SUBSTRING`/`PATINDEX` chains, `CROSS APPLY` parsing.
