@@ -2,11 +2,29 @@
 
 This folder is the team's shared memory for this repo. It is versioned in git, so changes are reviewed in
 pull requests like code. Claude Code (through `CLAUDE.md`) and GitHub Copilot (through
-`.github/copilot-instructions.md`) both read it. When the team agrees a new standard or makes a decision,
-add it here, with the reason. Don't keep it in personal notes or in an agent's private memory, where the
-rest of the team and the other tools can't see it.
+`.github/copilot-instructions.md`) both read it. When the team agrees a new standard, learns something about
+Fabric that should guide future code, or makes a decision, add it here, with the reason. Don't keep it in
+personal notes or in an agent's private memory, where the rest of the team and the other tools can't see it.
 
 ## Files
 
-- [tsql_standards.md](tsql_standards.md): T-SQL standards for Fabric Warehouse, with the evidence for each
-  rule, and the decisions log.
+| File | Holds | Read |
+|------|-------|------|
+| [tsql-standards.md](tsql-standards.md) | T-SQL standards for Fabric Warehouse, and the lessons behind them | Before writing or reviewing T-SQL (Claude Code loads it every session) |
+| [testing-and-releases.md](testing-and-releases.md) | Standards for tests, pull requests, versioning and releases | Before testing, opening a PR or releasing |
+| [decisions-log.md](decisions-log.md) | Dated decisions that set direction, and open ones | When reviewing or revisiting a choice |
+
+## What belongs here
+
+- **Standards and lessons, not individual fixes.** Add something when it would change how someone writes
+  the next piece of code. A one-off bug fix belongs in its PR and the release notes.
+- **Give the reason.** Each standard says why: a measurement, an error number, or what went wrong.
+- **Only record what was checked on Fabric.** If something is untested, say so.
+
+## Changing it
+
+- People and agents both make changes through pull requests. Agents don't change `main` directly.
+- When a standard turns out to be wrong, fix it in the same PR as the code change that showed it.
+- Update the `updated` date at the top of a file you change.
+- Keep `tsql-standards.md` short. Split it only when it passes about 200 lines, or when a common task needs
+  only a small part of it.

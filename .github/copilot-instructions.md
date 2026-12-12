@@ -7,17 +7,22 @@ Machanic's sp_WhoIsActive) and `sp_whowasactive.sql` (past activity from QueryIn
 ## Follow the team's T-SQL standards
 
 **Before you write, change or review any T-SQL in this repo, open and read the file
-`.claude/memory/tsql_standards.md` (path from the repo root) in full, then follow it.** A link alone is not
-enough: read the file each time. It is the single source of truth for the team's standards and decisions,
-shared with Claude Code, and its rules are not repeated here.
+`.claude/memory/tsql-standards.md` (path from the repo root) in full, then follow it.** A link alone is not
+enough: read the file each time. It is the single source of truth for the team's standards, shared with
+Claude Code, and its rules are not repeated here.
 
-If you can't open the file, say so, and say that your answer may not follow the team's standards.
+Also read, from the same folder:
+
+- `testing-and-releases.md` before you run or change tests, open a pull request, or prepare a release.
+- `decisions-log.md` when you review a change or revisit an earlier choice.
+
+If you can't open a file, say so, and say that your answer may not follow the team's standards.
 
 Fabric Warehouse is not SQL Server: it compiles every statement on each call, compares text
 case-sensitively, stores text as UTF-8, and supports only some JSON features. Don't assume SQL Server
 behaviour.
 
-New standards and decisions go in `.claude/memory/`, not in this file.
+New standards, lessons and decisions go in `.claude/memory/`, not in this file.
 
 ## Repo conventions
 

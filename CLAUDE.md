@@ -10,10 +10,13 @@ This repo holds Fabric Warehouse versions of two procedures:
 
 - Follow the T-SQL standards when you write or review T-SQL. They are imported below, so they load with this
   file. Fabric differs from SQL Server in ways that matter (compile cost, collation, UTF-8, JSON support).
-- Record new standards and decisions in `.claude/memory/`, with the reason. Not in personal or
-  agent-private memory. See [.claude/memory/README.md](.claude/memory/README.md).
+- Before running tests, opening a PR or releasing, read
+  [.claude/memory/testing-and-releases.md](.claude/memory/testing-and-releases.md).
+- When reviewing or revisiting a choice, check [.claude/memory/decisions-log.md](.claude/memory/decisions-log.md).
+- Record new standards, lessons and decisions in `.claude/memory/`, with the reason. Not in personal or
+  agent-private memory, and not one entry per bug fix. See [.claude/memory/README.md](.claude/memory/README.md).
 
-@.claude/memory/tsql_standards.md
+@.claude/memory/tsql-standards.md
 
 ## Repo conventions
 
