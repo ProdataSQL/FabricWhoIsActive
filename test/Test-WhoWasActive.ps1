@@ -132,6 +132,7 @@ $procName = "WhoWasActive_TestProc_$id"
 $logName = "WhoWasActive_Log_$id"
 $destName = "WhoWasActive_Dest_$id"
 $label = "WhoWasActive_$id"
+$failedLabel = "${label}_fail" + ('x' * 4096)
 $connections = [System.Collections.Generic.List[System.Data.Common.DbConnection]]::new()
 $job = $null
 $waitCommand = $null
@@ -210,7 +211,7 @@ try {
     for ($run = 1; $run -le 2; $run++) {
         $null = Invoke-Query $monitor "SELECT COUNT(*) AS n FROM dbo.$fixtureName WHERE test_value = 0 OPTION (LABEL = '${label}_ok')"
     }
-    try { $null = Invoke-Query $monitor "SELECT 1 / (test_value - test_value) AS x FROM dbo.$fixtureName OPTION (LABEL = '${label}_fail')" } catch { }
+    try { $null = Invoke-Query $monitor "SELECT 1 / (test_value - test_value) AS x FROM dbo.$fixtureName OPTION (LABEL = '$failedLabel')" } catch { }
     # Client housekeeping with a lower-case EXEC after leading whitespace: hidden by default (2.2).
     # The procedure name itself must be lower case: Fabric's catalog is case-sensitive.
     Invoke-Statement $monitor "`r`n`t  exec sp_set_session_context @key = N'whowas_ssc_$id', @value = 1;"
@@ -268,14 +269,14 @@ try {
     $ok = @($labelled.Select("label = '${label}_ok'"))
     Assert-Condition ($ok.Count -eq 2 -and @($ok | Where-Object { $_.status -eq 'Succeeded' -and $_.session_id -eq $monitorId -and $_.row_count -eq 1 -and $_.CPU -isnot [DBNull] }).Count -eq 2) 'Successful statements must show status, session, row count, and CPU.'
     $failed = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @status = 'failed', @filter_type = 'label', @filter = '${label}%'"
-    Assert-Condition ($failed.Rows.Count -eq 1 -and $failed.Rows[0].label -eq "${label}_fail" -and $failed.Rows[0].error_code -eq 8134) 'The failing statement must show as Failed with error 8134.'
+    Assert-Condition ($failed.Rows.Count -eq 1 -and $failed.Rows[0].label -ceq $failedLabel -and $failed.Rows[0].error_code -eq 8134) 'The failing statement must show error 8134 and preserve its label above 4 KB.'
     Assert-Condition ($ok[0].start_time -ge $ok[1].start_time) 'Default order must be newest first.'
     Write-Host 'PASS: label and status filters, resource columns, and default order.'
 
     $statementId = $ok[0].dist_statement_id
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'statement_id', @filter = '$statementId'"
     Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].dist_statement_id -eq $statementId) 'The statement_id filter must return exactly that statement.'
-    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'query_hash', @filter = '$($ok[0].query_hash)', @not_filter_type = 'label', @not_filter = '${label}_fail'"
+    $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'query_hash', @filter = '$($ok[0].query_hash)', @not_filter_type = 'label', @not_filter = '${label}_fail%'"
     Assert-Condition ($rows.Rows.Count -ge 2) 'The query_hash filter must return both runs.'
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter = '$monitorId', @filter_type = 'session', @not_filter_type = 'label', @not_filter = '${label}_ok'"
     Assert-Condition (@($rows.Rows | Where-Object { $_.session_id -ne $monitorId -or $_.label -eq "${label}_ok" }).Count -eq 0) 'Session filter and label not_filter must combine.'
@@ -286,6 +287,45 @@ try {
     $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'command', @filter = '%whowas[_]ssc[_]$id%'"
     Assert-Condition ($rows.Rows.Count -eq 0) 'sp_set_session_context must be hidden by default, whatever its case and leading whitespace.'
     Write-Host 'PASS: housekeeping filter ignores case and leading whitespace.'
+
+    # Only the form Fabric clients send is hidden: EXEC, one whitespace character, the plain name, then a
+    # character that can't continue the name. Hand-typed EXECUTE, sys. and bracketed calls stay visible,
+    # because recognising every spelling made each call up to 50 times slower.
+    $housekeepingCases = @(
+        @{ Text = "EXEC sp_set_session_context @key=N'test', @value=1"; Hidden = $true },
+        @{ Text = "EXEC sys.sp_set_session_context @key=N'test', @value=1"; Hidden = $false },
+        @{ Text = "EXECUTE sp_set_session_context @key=N'test', @value=1"; Hidden = $false },
+        @{ Text = "EXEC`tsp_set_session_context @key=N'test', @value=1"; Hidden = $true },
+        @{ Text = "`r`n  eXeCuTe`r`n [sys].[sp_set_session_context] @key=N'test', @value=1"; Hidden = $false },
+        @{ Text = 'EXEC [sp_set_session_context];'; Hidden = $false },
+        @{ Text = "EXEC sp_set_session_context/*trace*/ @key=N'test', @value=1"; Hidden = $true },
+        @{ Text = "EXEC sp_set_session_context--trace`r`n @key=N'test', @value=1"; Hidden = $true },
+        @{ Text = 'EXEC sp_set_session_context_custom @p=1'; Hidden = $false },
+        @{ Text = 'EXEC [sp_set_session_context-custom] @p=1'; Hidden = $false },
+        @{ Text = 'EXEC [sp_set_session_context/custom] @p=1'; Hidden = $false },
+        @{ Text = 'EXEC "sp_set_session_context-custom" @p=1'; Hidden = $false },
+        @{ Text = 'EXEC "sp_set_session_context/custom" @p=1'; Hidden = $false },
+        @{ Text = 'EXEC dbo.sp_set_session_context_custom @p=1'; Hidden = $false },
+        @{ Text = 'EXEC sp_set_session_context#tmp @p=1'; Hidden = $false },
+        @{ Text = "  exec sp_set_session_context @key=N'test', @value=1"; Hidden = $true },
+        @{ Text = 'EXEC dbo.sp_set_session_context @p=1'; Hidden = $false },
+        @{ Text = 'EXEC [sys.sp_set_session_context] @p=1'; Hidden = $false },
+        @{ Text = "EXEC(N'SELECT 1')"; Hidden = $false },
+        @{ Text = $null; Hidden = $false }
+    )
+    $housekeepingSnapshots = @(foreach ($case in $housekeepingCases) {
+        $case.Id = [guid]::NewGuid().ToString()
+        @{ statement_id = $case.Id; sql_text = $case.Text }
+    })
+    $housekeepingJson = (ConvertTo-Json -Compress -InputObject $housekeepingSnapshots).Replace("'","''")
+    Invoke-Statement $monitor "INSERT INTO dbo.$logName (session_id, sql_text, database_name, start_time, collection_time, dist_statement_id, label) SELECT $monitorId, j.sql_text, DB_NAME(), DATEADD(second,-1,SYSDATETIME()), SYSDATETIME(), j.statement_id, '${label}_housekeeping' FROM OPENJSON(N'$housekeepingJson') WITH (statement_id uniqueidentifier, sql_text varchar(max)) j"
+    foreach ($showSystem in @(0,1)) {
+        $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive @minutes=30, @whoisactive_log='dbo.$logName', @status='logged', @filter_type='label', @filter='${label}_housekeeping', @show_system_spids=$showSystem"
+        $expectedIds = @($housekeepingCases | Where-Object { $showSystem -eq 1 -or -not $_.Hidden } | ForEach-Object Id | Sort-Object)
+        $actualIds = @($rows.Rows | ForEach-Object { $_.dist_statement_id.ToString() } | Sort-Object)
+        Assert-Condition (($actualIds -join ',') -ceq ($expectedIds -join ',')) "Housekeeping must hide only the client form of sp_set_session_context and respect @show_system_spids=$showSystem."
+    }
+    Write-Host 'PASS: housekeeping hides the client form only, keeps look-alike names, and the system override shows all.'
 
     $alter = $altered.Rows[0]
     $middle = $alter.start_time.AddTicks([long](($alter.end_time - $alter.start_time).Ticks / 2))
@@ -346,7 +386,24 @@ try {
     Invoke-Statement $monitor "EXEC dbo.sp_whowasactive $window, @filter_type = 'label', @filter = '${label}%', @destination_table = '$Database.dbo.$destName'"
     $saved = Invoke-Query $monitor "SELECT COUNT(*) AS n, COUNT(CPU) AS cpu FROM dbo.$destName"
     Assert-Condition ($saved.Rows[0].n -eq 4 -and $saved.Rows[0].cpu -eq 4) 'Logging must insert the four labelled statements.'
+    $savedLabel = Invoke-Query $monitor "SELECT label FROM dbo.$destName WHERE dist_statement_id = '$($failed.Rows[0].dist_statement_id)'"
+    Assert-Condition ($savedLabel.Rows.Count -eq 1 -and $savedLabel.Rows[0].label -ceq $failedLabel) 'Logging must preserve the complete history label above 4 KB.'
     Write-Host 'PASS: return schema and logging to a table.'
+
+    foreach ($blockerCount in @(700,2000)) {
+        $largeStatementId = [guid]::NewGuid()
+        $blockerIds = @(20000..(20000 + $blockerCount - 1))
+        $blockerJson = ConvertTo-Json -Compress -InputObject $blockerIds
+        $expectedBlockers = $blockerIds -join ','
+        Invoke-Statement $monitor "INSERT INTO dbo.$logName (session_id, sql_text, database_name, start_time, collection_time, dist_statement_id, blocking_session_id) SELECT $monitorId, 'SELECT 1', DB_NAME(), DATEADD(second, -1, SYSDATETIME()), SYSDATETIME(), '$largeStatementId', CONVERT(int, j.[value]) FROM OPENJSON(N'$blockerJson') j"
+        $largeArguments = "@minutes = 30, @whoisactive_log = 'dbo.$logName', @status = 'logged', @filter_type = 'statement_id', @filter = '$largeStatementId'"
+        $rows = Invoke-Query $monitor "EXEC dbo.sp_whowasactive $largeArguments"
+        Assert-Condition ($rows.Rows.Count -eq 1 -and $rows.Rows[0].blocking_session_ids -ceq $expectedBlockers -and $rows.Rows[0].logged_snapshots -eq $blockerCount) "All $blockerCount blocker IDs must be returned in numeric order without truncation."
+        Invoke-Statement $monitor "EXEC dbo.sp_whowasactive $largeArguments, @destination_table = 'dbo.$destName'"
+        $saved = Invoke-Query $monitor "SELECT blocking_session_ids FROM dbo.$destName WHERE dist_statement_id = '$largeStatementId'"
+        Assert-Condition ($saved.Rows.Count -eq 1 -and $saved.Rows[0].blocking_session_ids -ceq $expectedBlockers) "Logging must preserve all $blockerCount blocker IDs in the generated destination table."
+    }
+    Write-Host 'PASS: blocker lists above 4 KB and 8 KB, including destination roundtrips.'
 }
 catch {
     $failure = $_

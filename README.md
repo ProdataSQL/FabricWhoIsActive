@@ -45,6 +45,30 @@ and `dist_statement_id` are included.
 
 See [V2 changes](V2-changes.md) for the column changes, fixes, and how the ETA is kept safe.
 
+## What's new in 2.3
+
+2.3 fixes two `sp_whowasactive` problems and changes some output:
+
+- **Procedures named like `sp_set_session_context` are no longer hidden.** 2.2 hid any
+  command starting `EXEC sp_set_session_context`, so `sp_set_session_context_custom` and
+  similar procedures disappeared too. Now only the call Fabric clients send when they
+  connect is hidden: `EXEC`, the plain name, then anything that can't continue the name.
+  Calls typed by hand as `EXECUTE`, `sys.sp_set_session_context` or
+  `[sp_set_session_context]` are shown, because recognising every spelling made each call
+  up to 50 times slower. `@show_system_spids = 1` still shows them all.
+- **Long labels and blocker lists are kept whole.** Tables created by
+  `sp_whowasactive @return_schema` now use `varchar(8000)` for `label` and `varchar(max)` for
+  `blocking_session_ids`, so long QueryInsights labels and large blocker lists are saved
+  intact. Widen existing tables before logging such values:
+
+  ```sql
+  ALTER TABLE dbo.whowasactive_log ALTER COLUMN label varchar(8000) NULL;
+  ALTER TABLE dbo.whowasactive_log ALTER COLUMN blocking_session_ids varchar(max) NULL;
+  ```
+
+  Use your `@destination_table` name, not the `sp_whoisactive` table passed as
+  `@whoisactive_log`.
+
 ## What's new in 2.2
 
 2.2 changes some output to match Adam's procedure or to remove surprises. Check any

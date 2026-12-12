@@ -1,4 +1,4 @@
-/****** Object:  StoredProcedure [dbo].[sp_whoisactive]    Version: 2.2.0 (2026-12-11) ******/
+/****** Object:  StoredProcedure [dbo].[sp_whoisactive]    Version: 2.3.0 (2026-12-12) ******/
 SET ANSI_NULLS ON
 GO
 
@@ -7,7 +7,7 @@ GO
 /*********************************************************************************************
 Fabric sp_whoisactive by Bob Duffy. bob@prodata.ie
 
-Version: 2.2.0 (2026-12-11)
+Version: 2.3.0 (2026-12-12)
 Releases and upgrade notes: https://github.com/ProdataSQL/FabricWhoIsActive/releases
 
 This is based on the SqlDbEngine sp_WhoIsActive 

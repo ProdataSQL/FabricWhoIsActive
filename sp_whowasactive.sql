@@ -1,4 +1,4 @@
-/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.2.0 (2026-12-11) ******/
+/****** Object:  StoredProcedure [dbo].[sp_whowasactive]    Version: 2.3.0 (2026-12-12) ******/
 SET ANSI_NULLS ON
 GO
 
@@ -7,7 +7,7 @@ GO
 /*********************************************************************************************
 Fabric sp_whowasactive by Bob Duffy. bob@prodata.ie
 
-Version: 2.2.0 (2026-12-11)
+Version: 2.3.0 (2026-12-12)
 Releases and upgrade notes: https://github.com/ProdataSQL/FabricWhoIsActive/releases
 
 Companion to sp_whoisactive: shows statements that have finished, from this warehouse's
@@ -221,14 +221,14 @@ BEGIN
 	[row_count] bigint NULL,
 	[result_cache_hit] int NULL,
 	[is_distributed] int NULL,
-	[label] varchar(4000) NULL,
+	[label] varchar(8000) NULL,
 	[query_hash] varchar(100) NULL,
 	[dist_statement_id] uniqueidentifier NULL,
 	[root_batch_id] uniqueidentifier NULL,
 	[sql_command] varchar(max) NULL,
 	[session_start_time] datetime2(6) NULL,
 	[additional_info] varchar(max) NULL,
-	[blocking_session_ids] varchar(4000) NULL,
+	[blocking_session_ids] varchar(max) NULL,
 	[wait_info] varchar(100) NULL,
 	[blocked_session_count] int NULL,
 	[logged_snapshots] int NULL,
@@ -306,7 +306,7 @@ BEGIN
 	/* Not blocked is 0 in logs from sp_whoisactive 2.1 and NULL from 2.2; <> 0 drops both and
 	   keeps the negative codes (-2 orphaned DTC, -3 deferred recovery, -4 latch owner unknown). */
 	LEFT JOIN (
-		SELECT b.dist_statement_id, STRING_AGG(CONVERT(varchar(12),b.blocking_session_id),'','')
+		SELECT b.dist_statement_id, STRING_AGG(CONVERT(varchar(max),b.blocking_session_id),'','')
 			WITHIN GROUP (ORDER BY b.blocking_session_id) AS blocking_session_ids
 		FROM (SELECT DISTINCT dist_statement_id, blocking_session_id FROM ' + @log + N'
 			WHERE dist_statement_id IS NOT NULL AND blocking_session_id <> 0
@@ -325,10 +325,16 @@ BEGIN
 		AND (COALESCE(h.statement_type,'''') NOT IN (''ASSIGN'',''COND'',''BEGIN TRY'',''END TRY'',''BEGIN CATCH'',''END CATCH'',
 			''SET ON/OFF'',''SET CMD'',''SET ROWCNT'',''SET TXTSIZE'',''SET TRANSACTION ISOLATION LEVEL'',
 			''SELECT WITHOUT QUERY'',''PRINT'',''GOTO'',''RETURN NONE'') OR h.total_elapsed_time_ms >= 1000)' END
+		/* Housekeeping: Fabric clients send EXEC sp_set_session_context '...' when they connect. One
+		   prefix LIKE hides exactly that; the character after the name must not continue it, so
+		   procedures such as sp_set_session_context_custom stay visible. Hand-typed EXECUTE, sys. or
+		   bracketed calls are shown: parsing them made every call up to 50 times slower, because
+		   QueryInsights command text can hold a whole batch. */
 		+ CASE WHEN @show_system_spids = 1 THEN N'' ELSE N'
 		AND COALESCE(h.program_name,'''') <> ''QueryInsights''
 		AND LTRIM(COALESCE(h.command,''''),CHAR(9) + CHAR(10) + CHAR(13) + '' '') COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8
-			NOT LIKE ''EXEC sp[_]set[_]session[_]context%'' COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END
+			NOT LIKE ''EXEC['' + CHAR(9) + CHAR(10) + CHAR(13) + '' ]sp[_]set[_]session[_]context[^a-z0-9_#@$]%''
+				COLLATE Latin1_General_100_CI_AS_KS_WS_SC_UTF8' END
 		/* @filter / @not_filter: values are passed as parameters, never concatenated. */
 		+ CASE WHEN @filter = N'' OR (LOWER(@filter_type) = 'session' AND TRY_CONVERT(int,@filter) = 0) THEN N''
 			ELSE N'
@@ -416,7 +422,7 @@ BEGIN
 			''concat_null_yields_null'':ss.concat_null_yields_null,''transaction_isolation_level'':ss.transaction_isolation_level,
 			''lock_timeout'':ss.lock_timeout,''deadlock_priority'':ss.deadlock_priority) END'
 			ELSE N'CAST(NULL AS varchar(max))' END + N' AS additional_info
-		, ' + CASE WHEN @log IS NOT NULL THEN N'lb.blocking_session_ids' ELSE N'CAST(NULL AS varchar(4000))' END + N' AS blocking_session_ids
+		, ' + CASE WHEN @log IS NOT NULL THEN N'lb.blocking_session_ids' ELSE N'CAST(NULL AS varchar(max))' END + N' AS blocking_session_ids
 		, ' + CASE WHEN @log IS NOT NULL THEN N'la.wait_info' ELSE N'CAST(NULL AS varchar(100))' END + N' AS wait_info
 		, ' + CASE WHEN @log IS NOT NULL THEN N'la.blocked_session_count' ELSE N'CAST(NULL AS int)' END + N' AS blocked_session_count
 		, ' + CASE WHEN @log IS NOT NULL THEN N'la.logged_snapshots' ELSE N'CAST(NULL AS int)' END + N' AS logged_snapshots
