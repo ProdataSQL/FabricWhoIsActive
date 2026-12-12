@@ -23,4 +23,3 @@ notes, not here. When a decision changes, add a new row that says what it replac
 | 2026-12-12 | Prefer simple filter predicates over `CROSS APPLY` chains; failing open is fine for housekeeping filters. | Team preference from reviewing PR #23. |
 | 2026-12-12 | Keep team standards in `.claude/memory/`, in three files, read by Claude Code and GitHub Copilot. Changes go through pull requests. | One versioned, reviewed source of truth for people and both tools. |
 | Pending | Keep `JSON_OBJECT`, or go back to hand-built `CONCAT` + `STRING_ESCAPE` JSON. | `JSON_OBJECT` is about 4 µs per object slower (805 vs 444 ms for 100,000 rows) but makes no measurable difference in real calls (254 vs 255 ms). |
-| Pending | Adopt Semantic Versioning and a CHANGELOG (issue #22). | Under SemVer, output changes like 2.2.0's would be a major release, not minor. Welcomed, not yet agreed. |
