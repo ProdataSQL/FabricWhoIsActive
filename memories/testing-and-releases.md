@@ -34,7 +34,7 @@ updated: 2026-12-12
 - **Explain each change as problem, old behaviour, fix,** with upgrade steps when an existing table must
   change.
 - **Benchmark against `main` when a change can affect query time,** and put the timings in the PR. When
-  it's required, how to measure, and the regression budget are in section 10 of
+  it's required, how to measure, and the regression budget are in the "Performance gate" section of
   [tsql-standards.md](tsql-standards.md).
 
 ## Versioning and releases
