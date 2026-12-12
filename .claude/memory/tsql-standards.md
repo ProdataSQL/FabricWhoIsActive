@@ -98,6 +98,8 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
 - **History lags.** A session is recorded only after it disconnects, and a statement can take up to 15
   minutes to arrive. For running statements, use the DMVs.
 - **Command text has each quote doubled.** Undo it before showing or comparing the text.
+- **Command text has no leading whitespace.** QueryInsights strips it: none of 456,431 statements over 30
+  days started with a space, tab or line break. Don't `LTRIM` it; that only adds cost.
 - **Bound every scan on `start_time`,** so QueryInsights can skip old data.
 - **In per-row filters on long text such as `command`, use prefix `LIKE` patterns.** Avoid functions that
   process the whole string: `REPLACE`, `TRANSLATE`, `SUBSTRING`/`PATINDEX` chains, `CROSS APPLY` parsing.
@@ -139,7 +141,10 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
   tokens and no query blocks; PR #23's version is 10 lines, 166 tokens, 5 nested query blocks (`EXISTS`, a
   derived table, 3 `CROSS APPLY`s) and 8 intermediate names.
 - **Handle the cases that really occur, and fail open on the rest.** Check real data before handling rare
-  forms. In 30 days of Dev QueryInsights, all 1,908 `sp_set_session_context` calls were sent as
-  `EXEC sp_set_session_context`, and the simple and the 18-case filter hid exactly the same rows. For a
-  housekeeping filter, showing a rare extra row does no harm.
+  forms. In 30 days of Dev QueryInsights (456,431 statements), all 1,936 `sp_set_session_context` calls
+  were sent as `EXEC sp_set_session_context`; the `sys.`, `EXECUTE` and bracketed spellings never
+  occurred. For a housekeeping filter, showing a rare extra row does no harm.
+- **Don't make every call pay for a theoretical case.** If handling a case nobody has seen costs time on
+  every call, leave it out and fix it when someone reports it. PR #23's 18-case filter would have added
+  1.9 s to every default `sp_whowasactive` call (575 ms to 2,427 ms) for spellings that never occurred.
 - **Comments explain why,** especially where Fabric forces an unusual choice.
