@@ -74,8 +74,10 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
   where logged `additional_info` was always NULL.
 - **`FOR JSON PATH` fails as a subquery over warehouse tables** (error 15802). It works at top level and over
   DMVs.
-- **Cost:** `JSON_OBJECT` is about 4 µs per object slower than hand-built `CONCAT` + `STRING_ESCAPE`, with no
-  measurable difference in real calls. Whether to keep it is an open decision.
+- **Use `JSON_ARRAYAGG` and `JSON_OBJECT`, not hand-built `STRING_AGG` + `STRING_ESCAPE` JSON.** In bulk,
+  `JSON_OBJECT` costs about 4 µs per object more, but in real calls the two timed the same, even under heavy
+  locking (42,502 characters of lock JSON: 869 vs 873 ms), with byte-identical output. The built-in
+  functions are simpler and escape correctly.
 
 ## 6. Fabric behaviour to plan for
 
@@ -97,6 +99,20 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
   minutes to arrive. For running statements, use the DMVs.
 - **Command text has each quote doubled.** Undo it before showing or comparing the text.
 - **Bound every scan on `start_time`,** so QueryInsights can skip old data.
+- **In per-row filters on long text such as `command`, use prefix `LIKE` patterns.** Avoid functions that
+  process the whole string: `REPLACE`, `TRANSLATE`, `SUBSTRING`/`PATINDEX` chains, `CROSS APPLY` parsing.
+  `command` can hold a whole procedure, and those functions read all of it on every row; a prefix `LIKE`
+  reads only the start. Measured on Dev with `sp_whowasactive`'s housekeeping filter (PR #23), middle of
+  11 calls:
+
+  | Filter | 7-day window | 60-minute window |
+  |--------|--------------|------------------|
+  | One prefix `LIKE` | 1.6 s | 575 ms |
+  | `REPLACE`/`TRANSLATE` normalising | 10.7 s | 770 ms |
+  | `CROSS APPLY` + `PARSENAME` parsing | 75 s | 2,427 ms |
+
+  The filter alone over 30 days (450,000 statements) showed the same order: 469 ms, 4.3 s and 73 s, against
+  442 ms with no filter.
 - **Estimates from history are hints, not measurements.** The ETA compares elapsed time with a past run. Any
   QueryInsights error leaves it NULL rather than failing the call.
 
@@ -114,7 +130,16 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
 
 ## 9. Readability
 
-- **Prefer a simple predicate** (`LIKE`, or a couple of `REPLACE`s) over a chain of `CROSS APPLY`s for
-  filters. For housekeeping filters, failing open (showing a row you might have hidden) is acceptable.
-  Simple code is easier to review, and an extra row does no harm.
+- **Prefer one simple predicate.** A filter should be one expression a reviewer can describe in one
+  sentence. Avoid chains of `CROSS APPLY`s and nested string functions; on Fabric they are also slow
+  (section 7).
+- **Measure readability, don't argue it.** In a review, compare tokens, nesting depth, nested query blocks
+  and intermediate names (aliases the reader must track). These follow Halstead's size measures and
+  SonarSource's Cognitive Complexity. For the housekeeping filter: one prefix `LIKE` is 2 lines, about 33
+  tokens and no query blocks; PR #23's version is 10 lines, 166 tokens, 5 nested query blocks (`EXISTS`, a
+  derived table, 3 `CROSS APPLY`s) and 8 intermediate names.
+- **Handle the cases that really occur, and fail open on the rest.** Check real data before handling rare
+  forms. In 30 days of Dev QueryInsights, all 1,908 `sp_set_session_context` calls were sent as
+  `EXEC sp_set_session_context`, and the simple and the 18-case filter hid exactly the same rows. For a
+  housekeeping filter, showing a rare extra row does no harm.
 - **Comments explain why,** especially where Fabric forces an unusual choice.
