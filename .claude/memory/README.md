@@ -12,7 +12,7 @@ personal notes or in an agent's private memory, where the rest of the team and t
 |------|-------|------|
 | [tsql-standards.md](tsql-standards.md) | T-SQL standards for Fabric Warehouse, and the lessons behind them | Before writing or reviewing T-SQL (Claude Code loads it every session) |
 | [testing-and-releases.md](testing-and-releases.md) | Standards for tests, pull requests, versioning and releases | Before testing, opening a PR or releasing |
-| [decisions-log.md](decisions-log.md) | Dated decisions that set direction, and open ones | When reviewing or revisiting a choice |
+| [decisions-log.md](decisions-log.md) | Dated decisions that set direction, with the reason for each | When reviewing or revisiting a choice |
 
 ## What belongs here
 

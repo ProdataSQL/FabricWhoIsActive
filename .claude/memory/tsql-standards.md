@@ -98,6 +98,10 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
 - **History lags.** A session is recorded only after it disconnects, and a statement can take up to 15
   minutes to arrive. For running statements, use the DMVs.
 - **Command text has each quote doubled.** Undo it before showing or comparing the text.
+- **Command text has no leading whitespace.** QueryInsights strips it: none of 456,431 statements over 30
+  days started with a space, tab or line break. Don't `LTRIM` it; that only adds cost. Text from the
+  `sp_whoisactive` log is raw DMV text and can start with whitespace, so a filter that also sees log
+  rows (`sp_whowasactive @whoisactive_log`) keeps `LTRIM`. On Dev it cost about 40 ms per 450,000 rows.
 - **Bound every scan on `start_time`,** so QueryInsights can skip old data.
 - **In per-row filters on long text such as `command`, use prefix `LIKE` patterns.** Avoid functions that
   process the whole string: `REPLACE`, `TRANSLATE`, `SUBSTRING`/`PATINDEX` chains, `CROSS APPLY` parsing.
@@ -130,16 +134,47 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
 
 ## 9. Readability
 
-- **Prefer one simple predicate.** A filter should be one expression a reviewer can describe in one
-  sentence. Avoid chains of `CROSS APPLY`s and nested string functions; on Fabric they are also slow
-  (section 7).
+- **Favour `LIKE` over `CROSS APPLY` for filters.** A filter should be one expression a reviewer can
+  describe in one sentence. Parsing text with `CROSS APPLY` is harder to read and far slower on Fabric.
+  Measured on Dev with `sp_whowasactive`'s housekeeping filter:
+  - Default 60-minute call: 575 ms with a prefix `LIKE`, 2,427 ms with `CROSS APPLY`, **a 322% increase**.
+  - The filter alone over 30 days (about 450,000 statements): 0.47 s with a prefix `LIKE`, 73 s with
+    `CROSS APPLY`, **about 72 seconds more**.
 - **Measure readability, don't argue it.** In a review, compare tokens, nesting depth, nested query blocks
   and intermediate names (aliases the reader must track). These follow Halstead's size measures and
   SonarSource's Cognitive Complexity. For the housekeeping filter: one prefix `LIKE` is 2 lines, about 33
   tokens and no query blocks; PR #23's version is 10 lines, 166 tokens, 5 nested query blocks (`EXISTS`, a
   derived table, 3 `CROSS APPLY`s) and 8 intermediate names.
 - **Handle the cases that really occur, and fail open on the rest.** Check real data before handling rare
-  forms. In 30 days of Dev QueryInsights, all 1,908 `sp_set_session_context` calls were sent as
-  `EXEC sp_set_session_context`, and the simple and the 18-case filter hid exactly the same rows. For a
-  housekeeping filter, showing a rare extra row does no harm.
+  forms. In 30 days of Dev QueryInsights (456,431 statements), all 1,936 `sp_set_session_context` calls
+  were sent as `EXEC sp_set_session_context`; the `sys.`, `EXECUTE` and bracketed spellings never
+  occurred. For a housekeeping filter, showing a rare extra row does no harm.
+- **Don't make every call pay for a theoretical case.** If handling a case nobody has seen costs time on
+  every call, leave it out and fix it when someone reports it. PR #23's 18-case filter would have made
+  every default `sp_whowasactive` call 322% slower (first bullet above) for spellings that never occurred.
 - **Comments explain why,** especially where Fabric forces an unusual choice.
+
+## 10. Performance gate
+
+Weigh a feature's value against what it costs every call. Benchmark against a baseline only when a change
+can change how much work a call does.
+
+- **When it's required:** new or changed per-row predicates, joins, `APPLY` or subqueries over
+  QueryInsights or the DMVs; functions on long text columns such as `command` or `sql_text`; new
+  aggregations, window functions or extra passes over history; anything that changes the shape of the
+  dynamic SQL. **Not required** for comments, help text, column renames, version or header changes,
+  test-only changes, or optional paths that are off by default (still say what they cost in the PR).
+- **How to measure:** install the baseline (`main`) and the candidate side by side under temporary
+  names. Make one warm-up call each, then alternate calls over the same fixed window and compare
+  medians: at least 11 calls at the default window, and for `sp_whowasactive` at least 5 each at 1 day
+  and 7 days. Hash both outputs to check they return the same rows. Drop the temporary procedures
+  afterwards, and put the table in the PR description.
+- **The budget:** a regression above 10% or 100 ms on the default call, or above 25% on longer windows,
+  needs a written justification in the PR. Weigh it against how often the case it handles occurs: count
+  that in 30 days of real QueryInsights data. If the case never occurs, prefer the cheaper design and
+  accept an extra row or failing open (section 9).
+- **Why:** PR #23's `CROSS APPLY` + `PARSENAME` housekeeping filter made the default `sp_whowasactive`
+  call 369% slower (639 ms to 3.0 s), and 1-day and 7-day calls took about 80 s instead of 1.0 to 1.7 s.
+  It recognised spellings that occurred 0 times in 456,431 statements over 30 days. A single prefix
+  `LIKE` timed the same as 2.2.0 and hid the same real rows. The PR reported only correctness tests,
+  with no timings.

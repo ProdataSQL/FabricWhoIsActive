@@ -33,6 +33,9 @@ updated: 2026-12-12
 - **Say what was tested, where, and what wasn't,** including anything not rerun after the last change.
 - **Explain each change as problem, old behaviour, fix,** with upgrade steps when an existing table must
   change.
+- **Benchmark against `main` when a change can affect query time,** and put the timings in the PR. When
+  it's required, how to measure, and the regression budget are in section 10 of
+  [tsql-standards.md](tsql-standards.md).
 
 ## Versioning and releases
 
