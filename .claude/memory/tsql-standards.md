@@ -153,3 +153,28 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
   every call, leave it out and fix it when someone reports it. PR #23's 18-case filter would have made
   every default `sp_whowasactive` call 322% slower (first bullet above) for spellings that never occurred.
 - **Comments explain why,** especially where Fabric forces an unusual choice.
+
+## 10. Performance gate
+
+Weigh a feature's value against what it costs every call. Benchmark against a baseline only when a change
+can change how much work a call does.
+
+- **When it's required:** new or changed per-row predicates, joins, `APPLY` or subqueries over
+  QueryInsights or the DMVs; functions on long text columns such as `command` or `sql_text`; new
+  aggregations, window functions or extra passes over history; anything that changes the shape of the
+  dynamic SQL. **Not required** for comments, help text, column renames, version or header changes,
+  test-only changes, or optional paths that are off by default (still say what they cost in the PR).
+- **How to measure:** install the baseline (`main`) and the candidate side by side under temporary
+  names. Make one warm-up call each, then alternate calls over the same fixed window and compare
+  medians: at least 11 calls at the default window, and for `sp_whowasactive` at least 5 each at 1 day
+  and 7 days. Hash both outputs to check they return the same rows. Drop the temporary procedures
+  afterwards, and put the table in the PR description.
+- **The budget:** a regression above 10% or 100 ms on the default call, or above 25% on longer windows,
+  needs a written justification in the PR. Weigh it against how often the case it handles occurs: count
+  that in 30 days of real QueryInsights data. If the case never occurs, prefer the cheaper design and
+  accept an extra row or failing open (section 9).
+- **Why:** PR #23's `CROSS APPLY` + `PARSENAME` housekeeping filter made the default `sp_whowasactive`
+  call 369% slower (639 ms to 3.0 s), and 1-day and 7-day calls took about 80 s instead of 1.0 to 1.7 s.
+  It recognised spellings that occurred 0 times in 456,431 statements over 30 days. A single prefix
+  `LIKE` timed the same as 2.2.0 and hid the same real rows. The PR reported only correctness tests,
+  with no timings.
