@@ -148,6 +148,6 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
   were sent as `EXEC sp_set_session_context`; the `sys.`, `EXECUTE` and bracketed spellings never
   occurred. For a housekeeping filter, showing a rare extra row does no harm.
 - **Don't make every call pay for a theoretical case.** If handling a case nobody has seen costs time on
-  every call, leave it out and fix it when someone reports it. PR #23's 18-case filter would have added
-  1.9 s to every default `sp_whowasactive` call (575 ms to 2,427 ms) for spellings that never occurred.
+  every call, leave it out and fix it when someone reports it. PR #23's 18-case filter would have made
+  every default `sp_whowasactive` call 322% slower (first bullet above) for spellings that never occurred.
 - **Comments explain why,** especially where Fabric forces an unusual choice.
