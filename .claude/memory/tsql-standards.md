@@ -132,9 +132,12 @@ Fabric has no XML type, so structured columns (`locks`, `additional_info`) are J
 
 ## 9. Readability
 
-- **Prefer one simple predicate.** A filter should be one expression a reviewer can describe in one
-  sentence. Avoid chains of `CROSS APPLY`s and nested string functions; on Fabric they are also slow
-  (section 7).
+- **Favour `LIKE` over `CROSS APPLY` for filters.** A filter should be one expression a reviewer can
+  describe in one sentence. Parsing text with `CROSS APPLY` is harder to read and far slower on Fabric.
+  Measured on Dev with `sp_whowasactive`'s housekeeping filter:
+  - Default 60-minute call: 575 ms with a prefix `LIKE`, 2,427 ms with `CROSS APPLY`, **a 322% increase**.
+  - The filter alone over 30 days (about 450,000 statements): 0.47 s with a prefix `LIKE`, 73 s with
+    `CROSS APPLY`, **about 72 seconds more**.
 - **Measure readability, don't argue it.** In a review, compare tokens, nesting depth, nested query blocks
   and intermediate names (aliases the reader must track). These follow Halstead's size measures and
   SonarSource's Cognitive Complexity. For the housekeeping filter: one prefix `LIKE` is 2 lines, about 33
